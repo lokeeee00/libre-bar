@@ -66,8 +66,8 @@ function normalizeSettings(raw) {
   var range = numberOr(src.rangeHours, 12)
   if (RANGE_OPTIONS.indexOf(range) === -1) range = 12
   var alerts = boolOr(src.alerts, true)
-  var alertMinutes = numberOr(src.alertMinutes, 15)
-  if (ALERT_OPTIONS.indexOf(alertMinutes) === -1) alertMinutes = 15
+  var alertMinutes = numberOr(src.alertMinutes, 5)
+  if (ALERT_OPTIONS.indexOf(alertMinutes) === -1) alertMinutes = 5
   var alertSound = typeof src.alertSound === "string" && ALERT_SOUNDS.indexOf(src.alertSound) !== -1 ? src.alertSound : "warning"
   var rawVersion = typeof src.lluVersion === "string" ? src.lluVersion.trim() : ""
   var lluVersion = /^\d+\.\d+\.\d+$/.test(rawVersion) ? rawVersion : "4.16.0"

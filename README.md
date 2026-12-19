@@ -24,7 +24,7 @@ status and a history graph from your LibreLink Up account.
   manual refresh from the panel, right-click / middle-click on the bar widget,
   or the `R` key while the panel is open.
 - Out-of-range desktop notifications via `notify-send` with a warning sound,
-  with a cooldown of **5, 10 or 15 minutes** (default 15).
+  with a cooldown of **5, 10 or 15 minutes** (default 5).
 - English and Russian interface (`i18n/en.json`, `i18n/ru.json`), following
   the Omarchy shell language.
 
@@ -143,7 +143,7 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
   `/usr/bin/canberra-gtk-play --id=dialog-warning`.
 - Notifications are sent once per new reading timestamp and only for readings
   no older than 30 minutes.
-- Cooldown between notifications: **5, 10 or 15 minutes** (default 15),
+- Cooldown between notifications: **5, 10 or 15 minutes** (default 5),
   chosen with the separate buttons in the panel. The cooldown state is saved
   in `~/.local/state/omarchy/librelink-up-alerts.json`, so a shell restart
   does not reset it.
@@ -199,7 +199,7 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
 | `unit` | `mmol` | Display unit: `mmol` or `mgdl`. |
 | `rangeHours` | `12` | Graph range: `3`, `6`, `12` or `24`. |
 | `alerts` | `true` | Out-of-range notifications and sound on/off. |
-| `alertMinutes` | `15` | Notification cooldown: `5`, `10` or `15` minutes. |
+| `alertMinutes` | `5` | Notification cooldown: `5`, `10` or `15` minutes. |
 | `alertSound` | `warning` | Fixed warning sound (`dialog-warning`). |
 | `lluVersion` | `4.16.0` | Client API version header (semantic version). |
 
@@ -292,7 +292,7 @@ Abbott и LibreLink Up; используется недокументирова�
   неверном регионе покажет ошибку `bad_credentials`.
 - Уведомления `notify-send` при выходе сахара за целевой диапазон: только
   для свежих новых показаний, не чаще выбранного интервала (отдельные кнопки
-  5 / 10 / 15 минут, по умолчанию 15). Уведомления сопровождаются звуком
+  5 / 10 / 15 минут, по умолчанию 5). Уведомления сопровождаются звуком
   предупреждения через `canberra-gtk-play --id=dialog-warning`; звук
   отключается вместе с уведомлениями.
 - Автообновление — 1, 5, 10 или 15 минут (по умолчанию 5; можно выключить).

@@ -23,7 +23,7 @@
       "unit": "mmol",
       "rangeHours": 12,
       "alerts": true,
-      "alertMinutes": 15,
+      "alertMinutes": 5,
       "alertSound": "warning",
       "lluVersion": "4.16.0"
     },

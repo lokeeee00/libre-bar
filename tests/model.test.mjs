@@ -36,9 +36,9 @@ function snapshot(overrides = {}) {
 }
 
 test("settings normalize and refresh cycles", () => {
-  assert.deepEqual(M.normalizeSettings({}), { refreshMinutes: 5, unit: "mmol", rangeHours: 12, alerts: true, alertMinutes: 15, alertSound: "warning", lluVersion: "4.16.0" });
+  assert.deepEqual(M.normalizeSettings({}), { refreshMinutes: 5, unit: "mmol", rangeHours: 12, alerts: true, alertMinutes: 5, alertSound: "warning", lluVersion: "4.16.0" });
   assert.deepEqual(M.normalizeSettings({ refreshMinutes: 999, unit: "mgdl", rangeHours: 6, alerts: false, alertMinutes: 10, lluVersion: "4.16.0" }), { refreshMinutes: 5, unit: "mgdl", rangeHours: 6, alerts: false, alertMinutes: 10, alertSound: "warning", lluVersion: "4.16.0" });
-  assert.deepEqual(M.normalizeSettings({ refreshMinutes: -5, unit: "bad", rangeHours: 7, alertMinutes: 30 }), { refreshMinutes: 5, unit: "mmol", rangeHours: 12, alerts: true, alertMinutes: 15, alertSound: "warning", lluVersion: "4.16.0" });
+  assert.deepEqual(M.normalizeSettings({ refreshMinutes: -5, unit: "bad", rangeHours: 7, alertMinutes: 30 }), { refreshMinutes: 5, unit: "mmol", rangeHours: 12, alerts: true, alertMinutes: 5, alertSound: "warning", lluVersion: "4.16.0" });
   assert.equal(M.normalizeSettings({ alerts: "off" }).alerts, false);
   assert.equal(M.normalizeSettings({ alerts: "on" }).alerts, true);
   assert.equal(M.normalizeSettings({ alerts: null }).alerts, true);
