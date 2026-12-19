@@ -48,12 +48,11 @@ tracking and the graph still work; notifications and/or sound are skipped.
 
 ### From the Omarchy plugin marketplace
 
-Use the install button on the marketplace card, or copy/clone the repository
-into `~/.config/omarchy/plugins/io.github.lokeeee00.librelink`:
+Use the install button on the marketplace card, or install it with the Omarchy
+CLI:
 
 ```bash
-git clone https://github.com/lokeeee00/libre-bar.git \
-  ~/.config/omarchy/plugins/io.github.lokeeee00.librelink
+omarchy plugin add https://github.com/lokeeee00/libre-bar.git --enable --yes
 ```
 
 Then validate and enable the widget:
