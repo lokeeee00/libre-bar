@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.lokeeee00.librelink",
+  "name": "LibreLink Up",
+  "version": "1.0.0",
+  "author": "lokeeee00",
+  "license": "MIT",
+  "description": "Blood glucose reading, history graph and out-of-range alerts from LibreLink Up.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "LibreLink Up",
+    "description": "Shows current blood glucose, trend and a graph from LibreLink Up.",
+    "category": "system",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshMinutes": 5,
+      "unit": "mmol",
+      "rangeHours": 12,
+      "alerts": true,
+      "alertMinutes": 15,
+      "alertSound": "warning",
+      "lluVersion": "4.16.0"
+    },
+    "schema": [
+      {
+        "key": "refreshMinutes",
+        "type": "number",
+        "label": "Auto-refresh interval in minutes: 1, 5, 10 or 15 (0 disables periodic refresh)"
+      },
+      {
+        "key": "unit",
+        "type": "string",
+        "label": "Glucose unit: mmol or mgdl"
+      },
+      {
+        "key": "rangeHours",
+        "type": "number",
+        "label": "Graph time range in hours: 3, 6, 12 or 24"
+      },
+      {
+        "key": "alerts",
+        "type": "boolean",
+        "label": "Send a desktop notification when glucose leaves the target range"
+      },
+      {
+        "key": "alertMinutes",
+        "type": "number",
+        "label": "Minimum minutes between out-of-range notifications: 5, 10 or 15"
+      },
+      {
+        "key": "alertSound",
+        "type": "string",
+        "label": "Alert sound: warning"
+      },
+      {
+        "key": "lluVersion",
+        "type": "string",
+        "label": "LibreLink Up API client version (for example 4.16.0)"
+      }
+    ]
+  }
+}

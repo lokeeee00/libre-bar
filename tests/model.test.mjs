@@ -1,0 +1,291 @@
+// Tests for Model.js. The QML library is loaded by stripping .pragma library.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "Model.js"), "utf8")
+  .replace(".pragma library", "");
+const M = {};
+new Function("exports", source + `
+Object.assign(exports, {
+  normalizeSettings, nextRefresh, nextAlertMinutes, ALERT_SOUNDS, ALERT_SOUND_EVENTS, alertSoundEvent,
+  sanitizeText, normalizeErrorCode, parseSnapshot,
+  parseResult, toDisplay, formatGlucose, formatDisplayValue, trendGlyph, trendKey,
+  glucoseStatus, ageInfo, parseAlertState, evaluateAlert, buildAlertNotification, niceStep, buildGraph,
+});`)(M);
+
+const NOW = 1_800_000_000_000;
+
+function snapshot(overrides = {}) {
+  return {
+    ok: true,
+    fetchedAt: Math.floor(NOW / 1000),
+    patient: { name: "Anna Test", patientId: "patient-a" },
+    current: { mgdl: 112.4, trendArrow: 3, timestamp: Math.floor(NOW / 1000) - 60, isHigh: false, isLow: false },
+    targetLowMgdl: 70,
+    targetHighMgdl: 180,
+    graph: [
+      { t: Math.floor(NOW / 1000) - 3600, mgdl: 90 },
+      { t: Math.floor(NOW / 1000) - 1800, mgdl: 105 },
+      { t: Math.floor(NOW / 1000) - 60, mgdl: 112.4 },
+    ],
+    ...overrides,
+  };
+}
+
+test("settings normalize and refresh cycles", () => {
+  assert.deepEqual(M.normalizeSettings({}), { refreshMinutes: 5, unit: "mmol", rangeHours: 12, alerts: true, alertMinutes: 15, alertSound: "warning", lluVersion: "4.16.0" });
+  assert.deepEqual(M.normalizeSettings({ refreshMinutes: 999, unit: "mgdl", rangeHours: 6, alerts: false, alertMinutes: 10, lluVersion: "4.16.0" }), { refreshMinutes: 5, unit: "mgdl", rangeHours: 6, alerts: false, alertMinutes: 10, alertSound: "warning", lluVersion: "4.16.0" });
+  assert.deepEqual(M.normalizeSettings({ refreshMinutes: -5, unit: "bad", rangeHours: 7, alertMinutes: 30 }), { refreshMinutes: 5, unit: "mmol", rangeHours: 12, alerts: true, alertMinutes: 15, alertSound: "warning", lluVersion: "4.16.0" });
+  assert.equal(M.normalizeSettings({ alerts: "off" }).alerts, false);
+  assert.equal(M.normalizeSettings({ alerts: "on" }).alerts, true);
+  assert.equal(M.normalizeSettings({ alerts: null }).alerts, true);
+  assert.equal(M.normalizeSettings({ alertMinutes: 5 }).alertMinutes, 5);
+  assert.equal(M.nextAlertMinutes(5), 10);
+  assert.equal(M.nextAlertMinutes(10), 15);
+  assert.equal(M.nextAlertMinutes(15), 5);
+  assert.equal(M.normalizeSettings({ refreshMinutes: "abc" }).refreshMinutes, 5);
+  for (const bad of [null, "", "  ", false, true, [], {}, NaN, Infinity])
+    assert.equal(M.normalizeSettings({ refreshMinutes: bad }).refreshMinutes, 5, String(bad));
+  assert.equal(M.normalizeSettings({ refreshMinutes: "15" }).refreshMinutes, 15);
+  assert.equal(M.normalizeSettings({ rangeHours: null }).rangeHours, 12);
+  assert.equal(M.normalizeSettings({ rangeHours: "" }).rangeHours, 12);
+  assert.equal(M.normalizeSettings({ rangeHours: "6" }).rangeHours, 6);
+  assert.equal(M.nextRefresh(5), 10);
+  assert.equal(M.nextRefresh(15), 0);
+  assert.equal(M.nextRefresh(0), 1);
+  assert.equal(M.nextRefresh(1), 5);
+  assert.equal(M.nextRefresh(10), 15);
+  assert.equal(M.normalizeSettings({ refreshMinutes: 1 }).refreshMinutes, 1);
+  assert.equal(M.normalizeSettings({ refreshMinutes: 0 }).refreshMinutes, 0);
+});
+
+test("lluVersion setting validates and defaults to 4.16.0", () => {
+  assert.equal(M.normalizeSettings({}).lluVersion, "4.16.0");
+  assert.equal(M.normalizeSettings({ lluVersion: "4.20.1" }).lluVersion, "4.20.1");
+  assert.equal(M.normalizeSettings({ lluVersion: " 4.21.0 " }).lluVersion, "4.21.0");
+  for (const bad of ["", "4.2", "v4.16.0", "4.16.0.1", "abc", null, 4160, {}, []])
+    assert.equal(M.normalizeSettings({ lluVersion: bad }).lluVersion, "4.16.0", String(bad));
+});
+
+test("alert sound settings normalize and stay on warning", () => {
+  assert.equal(M.normalizeSettings({ alertSound: "alarm" }).alertSound, "warning");
+  assert.equal(M.normalizeSettings({ alertSound: "<bad>" }).alertSound, "warning");
+  assert.equal(M.normalizeSettings({ alertSound: null }).alertSound, "warning");
+  assert.deepEqual(M.ALERT_SOUNDS, ["warning"]);
+  assert.equal(M.alertSoundEvent("warning"), "dialog-warning");
+  assert.equal(M.alertSoundEvent("unknown"), "dialog-warning");
+});
+
+test("dynamic text is neutralized for PlainText and tooltip sinks", () => {
+  const name = M.sanitizeText("<b>Ann</b> & <img src=x onerror=alert(1)>", 80);
+  assert.ok(!/[<>&]/.test(name), name);
+  assert.equal(name, "‹b›Ann‹/b› ＆ ‹img src=x onerror=alert(1)›");
+  assert.equal(M.sanitizeText("Ann\n\tMarie\u0000\u202e"), "Ann Marie");
+  assert.equal(M.sanitizeText("x".repeat(200), 80).length, 80);
+  assert.equal(M.sanitizeText(null), "");
+  assert.equal(M.sanitizeText(42), "");
+  const parsed = M.parseResult(JSON.stringify(snapshot({ patient: { name: "<script>alert(1)</script>", patientId: "patient-a" } })));
+  assert.ok(parsed.ok);
+  assert.ok(!/[<>&]/.test(parsed.patient.name));
+  assert.ok(parsed.patient.name.length <= 80);
+});
+
+test("sanitizeText truncation never splits a surrogate pair", () => {
+  const cut = M.sanitizeText("a".repeat(79) + "😀b", 80);
+  assert.equal(cut, "a".repeat(79));
+  assert.ok(!/[\uD800-\uDFFF]/.test(cut.slice(-1)));
+  const exact = M.sanitizeText("a".repeat(78) + "😀", 80);
+  assert.equal(exact, "a".repeat(78) + "😀");
+  assert.equal(exact.length, 80);
+});
+
+test("parseResult validates payloads and maps error codes", () => {
+  const ok = M.parseResult(JSON.stringify(snapshot()));
+  assert.ok(ok.ok);
+  assert.equal(ok.patient.name, "Anna Test");
+  assert.deepEqual(M.parseResult("not json"), { ok: false, errorCode: "invalid_response" });
+  assert.deepEqual(M.parseResult(""), { ok: false, errorCode: "invalid_response" });
+  assert.deepEqual(M.parseResult("[]"), { ok: false, errorCode: "invalid_response" });
+  assert.deepEqual(M.parseResult(JSON.stringify({ ok: false, errorCode: "bad_credentials" })), { ok: false, errorCode: "bad_credentials" });
+  assert.deepEqual(M.parseResult(JSON.stringify({ ok: false, errorCode: "<b>boom</b>" })), { ok: false, errorCode: "unexpected" });
+  assert.deepEqual(M.parseResult(JSON.stringify({ ok: true, current: { mgdl: "112", timestamp: 1 } })), { ok: false, errorCode: "invalid_response" });
+  assert.equal(M.parseResult("x".repeat(300000)).ok, false);
+});
+
+test("snapshot parsing bounds arrays, timestamps and targets", () => {
+  const graph = [];
+  for (let i = 0; i < 600; i++) graph.push({ t: 1700000000 + i * 60, mgdl: 100 + i });
+  graph.push({ t: "bad", mgdl: 100 }, { t: 1700001000, mgdl: 5000 }, null);
+  const parsed = M.parseSnapshot(JSON.stringify(snapshot({
+    graph,
+    targetLowMgdl: 400,
+    targetHighMgdl: 100,
+    patient: { name: "A", patientId: "../../etc" },
+    current: { mgdl: 112, trendArrow: 99, timestamp: 1700000000, isHigh: false, isLow: false },
+  })));
+  assert.ok(parsed);
+  assert.equal(parsed.graph.length, 400);
+  assert.equal(parsed.targetLowMgdl, 70);
+  assert.equal(parsed.targetHighMgdl, 180);
+  assert.equal(parsed.patient.patientId, "");
+  assert.equal(parsed.current.trendArrow, 0);
+  assert.equal(parsed.graph[399].mgdl, 699);
+  assert.equal(M.parseSnapshot("{}"), null);
+  assert.equal(M.parseSnapshot(JSON.stringify(snapshot({ current: { mgdl: 5, timestamp: 1700000000 } }))), null);
+});
+
+test("glucose display conversion and localization", () => {
+  const comma = (value, decimals) => value.toFixed(decimals).replace(".", ",");
+  assert.equal(M.formatGlucose(112.4, "mmol", comma), "6,2");
+  assert.equal(M.formatGlucose(112.4, "mgdl", comma), "112");
+  assert.equal(M.formatGlucose(100, "mmol"), "5.5");
+  assert.equal(M.formatGlucose(100, "mgdl"), "100");
+  assert.equal(M.toDisplay(180.182, "mmol"), 180.182 / 18.0182);
+  assert.equal(M.formatDisplayValue(2.5, "mmol", comma), "2,5");
+  assert.equal(M.formatDisplayValue(5, "mgdl", comma), "5");
+});
+
+test("trend, status and age helpers", () => {
+  assert.equal(M.trendGlyph(1), "↓");
+  assert.equal(M.trendGlyph(5), "↑");
+  assert.equal(M.trendGlyph(0), "");
+  assert.equal(M.trendKey(4), "trend.rising");
+  assert.equal(M.trendKey(0), "");
+  assert.equal(M.glucoseStatus(60, 70, 180), "low");
+  assert.equal(M.glucoseStatus(70, 70, 180), "inRange");
+  assert.equal(M.glucoseStatus(180, 70, 180), "inRange");
+  assert.equal(M.glucoseStatus(181, 70, 180), "high");
+  assert.deepEqual(M.ageInfo(1000, 1000 * 1000 + 30 * 1000), { unit: "now", count: 0 });
+  assert.deepEqual(M.ageInfo(1000, 1000 * 1000 + 5 * 60 * 1000), { unit: "min", count: 5 });
+  assert.deepEqual(M.ageInfo(1000, 1000 * 1000 + 3 * 3600 * 1000), { unit: "hour", count: 3 });
+  assert.deepEqual(M.ageInfo(1000, 1000 * 1000 + 48 * 3600 * 1000), { unit: "day", count: 2 });
+  assert.equal(M.ageInfo(NaN, NOW), null);
+});
+
+test("evaluateAlert throttles out-of-range notifications", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  const base = M.normalizeSettings({ alerts: true, alertMinutes: 15, lluVersion: "4.16.0" });
+  const high = (ts, mgdl = 250) => snapshot({ current: { mgdl, trendArrow: 4, timestamp: ts, isHigh: true, isLow: false } });
+  let r = M.evaluateAlert(snapshot(), null, NOW, base);
+  assert.equal(r.notify, false);
+  assert.equal(r.reason, "in_range");
+  r = M.evaluateAlert(high(nowSec - 60), null, NOW, base);
+  assert.equal(r.notify, true);
+  assert.equal(r.status, "high");
+  assert.equal(r.reason, "out_of_range");
+  assert.deepEqual(r.state, { lastAlertAt: NOW, lastAlertedReadingAt: nowSec - 60, lastStatus: "high" });
+  // Same reading timestamp is never re-notified, even after the cooldown.
+  r = M.evaluateAlert(high(nowSec - 60), r.state, NOW + 31 * 60000, base);
+  assert.equal(r.notify, false);
+  assert.equal(r.reason, "same_reading");
+  // A new reading inside the cooldown stays quiet.
+  r = M.evaluateAlert(high(nowSec + 4 * 60, 255), r.state, NOW + 5 * 60000, base);
+  assert.equal(r.notify, false);
+  assert.equal(r.reason, "cooldown");
+  // A new reading after the cooldown notifies again.
+  r = M.evaluateAlert(high(nowSec + 34 * 60, 260), r.state, NOW + 35 * 60000, base);
+  assert.equal(r.notify, true);
+  assert.equal(r.state.lastAlertedReadingAt, nowSec + 34 * 60);
+  // Stale readings, missing data and disabled alerts stay quiet.
+  assert.equal(M.evaluateAlert(high(nowSec - 3600), null, NOW, base).reason, "stale");
+  assert.equal(M.evaluateAlert(high(nowSec - 60), null, NOW, M.normalizeSettings({ alerts: false })).reason, "disabled");
+  assert.equal(M.evaluateAlert({}, "garbage", NOW, base).reason, "invalid");
+  assert.equal(M.evaluateAlert(high(nowSec - 60), null, NaN, base).reason, "invalid");
+  const low = snapshot({ current: { mgdl: 55, trendArrow: 2, timestamp: nowSec - 30, isHigh: false, isLow: true } });
+  r = M.evaluateAlert(low, null, NOW, base);
+  assert.equal(r.notify, true);
+  assert.equal(r.status, "low");
+  assert.deepEqual(M.parseAlertState("bad"), { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "" });
+  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: -5, lastAlertedReadingAt: 1e99, lastStatus: "x" })), { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "" });
+  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low" })), { lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low" });
+});
+
+test("notification sink text is localized, bounded and markup-free", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  const comma = (value, decimals) => value.toFixed(decimals).replace(".", ",");
+  const snap = snapshot({ current: { mgdl: 250, trendArrow: 4, timestamp: nowSec - 60, isHigh: true, isLow: false } });
+  const ru = {
+    "unit.mmol": "ммоль/л",
+    "notify.titleHigh": "Высокий уровень сахара",
+    "notify.body": "Сахар %1 %2%3. Цель %4–%5 %2."
+  };
+  const n = M.buildAlertNotification(snap, "mmol", comma, (k) => ru[k] || k);
+  assert.equal(n.status, "high");
+  assert.equal(n.title, "Высокий уровень сахара");
+  assert.equal(n.body, "Сахар 13,9 ммоль/л ↗. Цель 3,9–10,0 ммоль/л.");
+  const low = snapshot({ current: { mgdl: 55, trendArrow: 1, timestamp: nowSec - 60, isHigh: false, isLow: true } });
+  const evil = (k) => k === "notify.titleLow" ? "<b>Low</b>" : (k === "unit.mmol" ? "<script>" : "x %1 %2%3 %4 %5");
+  const bad = M.buildAlertNotification(low, "mmol", comma, evil);
+  assert.ok(!/[<>&]/.test(bad.title + bad.body));
+  assert.ok(bad.title.length <= 120 && bad.body.length <= 300);
+  assert.equal(M.buildAlertNotification(snapshot(), "mmol", comma, (k) => ru[k] || k), null);
+  assert.equal(M.buildAlertNotification(snap, "mmol", comma, null), null);
+});
+
+test("nice step picks readable intervals", () => {
+  assert.equal(M.niceStep(10, 4), 2.5);
+  assert.equal(M.niceStep(100, 4), 25);
+  assert.equal(M.niceStep(0, 4), 1);
+});
+
+test("buildGraph filters to the window and maps values into the plot", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  const snap = snapshot({
+    graph: [
+      { t: nowSec - 25 * 3600, mgdl: 80 },
+      { t: nowSec - 11 * 3600, mgdl: 90 },
+      { t: nowSec - 6 * 3600, mgdl: 200 },
+      { t: nowSec - 3600, mgdl: 100 },
+      { t: nowSec - 60, mgdl: 112.4 },
+    ],
+  });
+  const g = M.buildGraph(snap, { nowMs: NOW, rangeHours: 12, unit: "mmol", width: 400, height: 200, padding: { left: 34, right: 10, top: 12, bottom: 22 } });
+  assert.equal(g.empty, false);
+  assert.equal(g.points.length, 4);
+  assert.ok(g.points.every((p) => p.x >= 34 && p.x <= 390 && p.y >= 12 && p.y <= 178));
+  assert.ok(g.points[0].x < g.points[1].x && g.points[1].x < g.points[2].x && g.points[2].x < g.points[3].x);
+  assert.ok(g.current);
+  assert.equal(g.current.t, nowSec - 60);
+  assert.ok(g.band && g.band.yTop < g.band.yBottom);
+  assert.ok(g.yMin < g.yMax);
+  assert.ok(g.yTicks.length >= 2);
+  assert.equal(g.xTicks.length, 3);
+  assert.equal(g.xTicks[0].x, 34);
+  assert.equal(g.xTicks[2].x, 390);
+
+  const narrow = M.buildGraph(snap, { nowMs: NOW, rangeHours: 3, unit: "mgdl", width: 400, height: 200 });
+  assert.equal(narrow.points.length, 2);
+  assert.ok(narrow.points[0].x > 34);
+});
+
+test("buildGraph handles no data, tiny sizes and out-of-window current value", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  assert.equal(M.buildGraph(null, { nowMs: NOW, width: 400, height: 200 }).empty, true);
+  assert.equal(M.buildGraph(snapshot(), { nowMs: NOW, width: 20, height: 20 }).empty, true);
+  const oldSnap = snapshot({
+    graph: [{ t: nowSec - 10 * 3600, mgdl: 100 }],
+    current: { mgdl: 250, trendArrow: 1, timestamp: nowSec - 30 * 3600, isHigh: true, isLow: false },
+  });
+  const g = M.buildGraph(oldSnap, { nowMs: NOW, rangeHours: 6, unit: "mmol", width: 400, height: 200 });
+  assert.equal(g.empty, true);
+  const g2 = M.buildGraph(oldSnap, { nowMs: NOW, rangeHours: 24, unit: "mgdl", width: 400, height: 200 });
+  assert.equal(g2.empty, false);
+  assert.equal(g2.current, null);
+  assert.equal(g2.points.length, 1);
+  assert.ok(g2.yMax >= 180);
+});
+
+test("buildGraph appends the current measurement when graph is missing it", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  const snap = snapshot({
+    graph: [{ t: nowSec - 4 * 3600, mgdl: 100 }],
+    current: { mgdl: 120, trendArrow: 4, timestamp: nowSec - 30, isHigh: false, isLow: false },
+  });
+  const g = M.buildGraph(snap, { nowMs: NOW, rangeHours: 6, unit: "mmol", width: 420, height: 220 });
+  assert.equal(g.points.length, 2);
+  assert.equal(g.points[1].mgdl, 120);
+  assert.ok(g.current.x > g.points[0].x);
+});
