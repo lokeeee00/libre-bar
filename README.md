@@ -158,15 +158,17 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
 
 - Data goes directly from your machine to LibreLink Up; there is no telemetry,
   analytics or third-party server.
-- Allowed HTTPS hosts are exactly the regional hosts in the table above
-  (plus `api.libreview.io`). Redirects to other hosts or plain HTTP are
-  refused. Each request has a 15-second socket timeout, a whole refresh has a
-  30-second end-to-end deadline (the panel adds a 35-second watchdog that
-  terminates a stuck helper), and responses are limited to 2 MB; graph data is
-  limited to the last 24 hours and at most 400 points. The helper lock wait is
+- Allowed HTTPS hosts are exactly the regional hosts in the table above.
+  Redirects to other hosts or plain HTTP are refused. Each request has a 15-second socket timeout, a whole refresh has a
+  30-second end-to-end deadline that also interrupts blocking DNS, connect or
+  response-header waits (the panel adds a 35-second watchdog that terminates a
+  stuck helper), and responses are limited to 2 MB; graph data is limited to
+  the last 24 hours and at most 400 points. The account lock is held only for
+  short local state writes, never while waiting on the network, and its wait is
   bounded (5 seconds for sign-in changes, logout and `configure`), so a stalled
   refresh cannot block them; the panel also cancels an in-flight refresh before
-  saving new credentials or signing out.
+  saving new credentials or signing out. A refresh started with old credentials
+  discards its result instead of writing the cache if the account changed.
 - Auto-refresh is every 5 minutes by default (options: off, 1, 5, 10, 15),
   leader (primary screen) only. Change it with the auto-refresh button in the
   panel or the `refreshMinutes` setting; `0` disables periodic refresh. Data

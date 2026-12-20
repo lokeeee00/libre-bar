@@ -264,7 +264,8 @@ Panel {
     // previous account; discard it and fetch again with the new credentials.
     if (root.pendingRefresh) {
       root.pendingRefresh = false
-      root.refresh()
+      if (fetchProcess.running) fetchProcess.restartAfterExit = true
+      else root.refresh()
       return
     }
     if (fetchProcess.epoch !== root.accountEpoch) return
@@ -281,6 +282,23 @@ Panel {
       root.errorCode = parsed.errorCode
     }
     root.hasFetched = true
+  }
+
+  function finishFetchStartFailed() {
+    root.stopFetchWatchdogs()
+    fetchProcess.epoch = -1
+    root.loading = false
+    root.now = Date.now()
+    root.hasFetched = true
+    if (root.loggingOut) return
+    if (root.pendingRefresh) {
+      root.pendingRefresh = false
+      if (fetchProcess.running) fetchProcess.restartAfterExit = true
+      else root.refresh()
+      return
+    }
+    root.lastAttemptAt = 0
+    root.errorCode = "unexpected"
   }
 
   // Out-of-range notifications: leader only, at most one per alertMinutes,
@@ -410,7 +428,16 @@ Panel {
     // Stop an in-flight refresh before saving: it must not hold the helper lock
     // or write the old account's cache while the new credentials are saved.
     root.cancelFetch()
+    saveProcess.started = false
     saveProcess.running = true
+  }
+
+  function finishSaveStartFailed() {
+    if (!root.saving) return
+    root.saving = false
+    saveProcess.payload = ""
+    root.saveErrorCode = "unexpected"
+    Qt.callLater(function() { if (passwordField) passwordField.forceActiveFocus() })
   }
 
   function finishSave(raw) {
@@ -460,6 +487,7 @@ Panel {
     root.lastNotifyExit = -1
     root.now = Date.now()
     root.cancelFetch()
+    logoutProcess.started = false
     logoutProcess.running = true
   }
 
@@ -487,6 +515,14 @@ Panel {
     root.hasFetched = true
   }
 
+  function finishLogoutStartFailed() {
+    if (!root.loggingOut) return
+    root.loggingOut = false
+    root.errorCode = "unexpected"
+    root.hasFetched = true
+    root.now = Date.now()
+  }
+
   // The helper bounds a whole refresh with its own deadline; these timers are
   // the widget-side watchdog so a stuck process can never freeze loading or
   // block future refreshes, logout and credential changes.
@@ -504,14 +540,21 @@ Panel {
   }
 
   function onFetchWatchdog() {
-    if (!fetchProcess.running) return
-    fetchProcess.epoch = -1
-    fetchProcess.signal(15)
-    fetchKillTimer.restart()
+    if (fetchProcess.running) {
+      fetchProcess.epoch = -1
+      fetchProcess.signal(15)
+      fetchKillTimer.restart()
+    }
     root.loading = false
     root.now = Date.now()
     root.hasFetched = true
-    if (root.loggingOut || root.pendingRefresh) return
+    if (root.loggingOut) return
+    if (root.pendingRefresh) {
+      root.pendingRefresh = false
+      if (fetchProcess.running) fetchProcess.restartAfterExit = true
+      else root.refresh()
+      return
+    }
     root.lastAttemptAt = 0
     root.errorCode = "network"
   }
@@ -521,6 +564,8 @@ Panel {
     root.lastAttemptAt = Date.now()
     root.loading = true
     fetchProcess.epoch = root.accountEpoch
+    fetchProcess.started = false
+    fetchProcess.restartAfterExit = false
     fetchProcess.running = true
     fetchKillTimer.stop()
     fetchWatchdog.restart()
@@ -528,23 +573,38 @@ Panel {
 
   FileView {
     id: cacheFile
+    property bool hadFile: false
     path: root.cachePath
     watchChanges: true
     atomicWrites: true
     printErrors: false
     onFileChanged: reload()
-    onLoaded: root.applyCacheText(String(text() || ""))
-    onLoadFailed: root.hasFetched = true
+    onLoaded: {
+      cacheFile.hadFile = true
+      root.applyCacheText(String(text() || ""))
+    }
+    onLoadFailed: {
+      root.hasFetched = true
+      if (!cacheFile.hadFile) return
+      // Another panel instance signed out, saved credentials or cleared the
+      // cache. Do not guess why the file disappeared: drop the old reading and
+      // let a real fetch decide between new data and the sign-in form.
+      root.snapshot = null
+      root.errorCode = ""
+      if (root.opened && !root.saving && !root.loggingOut && !root.loading && !root.pendingRefresh) root.refresh()
+    }
   }
 
   FileView {
     id: alertStateFile
+    property bool hadFile: false
     path: root.alertStatePath
     watchChanges: true
     atomicWrites: true
     printErrors: false
     onFileChanged: reload()
     onLoaded: {
+      alertStateFile.hadFile = true
       root.alertState = Model.parseAlertState(String(text() || ""))
       root.alertStateLoaded = true
       if (root.snapshot) root.maybeNotify(root.snapshot)
@@ -552,13 +612,20 @@ Panel {
     onLoadFailed: {
       root.alertState = Model.parseAlertState("")
       root.alertStateLoaded = true
-      if (root.snapshot) root.maybeNotify(root.snapshot)
+      // Only a missing file at first load may trigger an alert. A later
+      // deletion means logout or credentials were cleared by another panel.
+      if (!alertStateFile.hadFile && root.snapshot) root.maybeNotify(root.snapshot)
     }
   }
 
   Process {
     id: logoutProcess
+    property bool started: false
     command: ["python3", root.pluginDir + "/bin/librelink_up.py", "logout"]
+    onStarted: logoutProcess.started = true
+    onRunningChanged: {
+      if (!running && !logoutProcess.started) root.finishLogoutStartFailed()
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.finishLogout(String(text || ""))
@@ -568,7 +635,21 @@ Panel {
   Process {
     id: fetchProcess
     property int epoch: -1
+    property bool started: false
+    property bool restartAfterExit: false
     command: ["python3", root.pluginDir + "/bin/librelink_up.py", "fetch", "--version", root.config.lluVersion]
+    onStarted: fetchProcess.started = true
+    onRunningChanged: {
+      if (running) return
+      if (!fetchProcess.started) {
+        root.finishFetchStartFailed()
+        return
+      }
+      if (fetchProcess.restartAfterExit) {
+        fetchProcess.restartAfterExit = false
+        Qt.callLater(root.refresh)
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.finishFetch(String(text || ""))
@@ -577,13 +658,18 @@ Panel {
 
   Process {
     id: saveProcess
+    property bool started: false
     property string payload: ""
     command: ["python3", root.pluginDir + "/bin/librelink_up.py", "save-credentials"]
     stdinEnabled: true
     onStarted: {
+      saveProcess.started = true
       write(saveProcess.payload + "\n")
       saveProcess.payload = ""
       root.formPassword = ""
+    }
+    onRunningChanged: {
+      if (!running && !saveProcess.started) root.finishSaveStartFailed()
     }
     stdout: StdioCollector {
       waitForEnd: true
@@ -654,6 +740,10 @@ Panel {
     if (!root.isLeader) {
       cacheFile.reload()
       if (root.snapshot === null && root.errorCode === "" && !root.loading && !root.saving) root.refresh()
+      return
+    }
+    if (root.snapshot === null && root.errorCode === "" && !root.loading && !root.saving) {
+      root.refresh()
       return
     }
     if (root.config.refreshMinutes > 0 && !root.loading && Date.now() - root.lastAttemptAt > 60000) root.refresh()
@@ -1509,9 +1599,9 @@ Panel {
               }
             }
 
-            // Other errors when there is no cached reading to fall back to.
+            // Errors when there is no cached reading to fall back to.
             Column {
-              visible: root.errorCode !== "" && root.errorCode !== "missing_credentials" && !root.formOpen
+              visible: root.errorCode !== "" && !root.formOpen
               width: parent.width
               spacing: Commons.Style.space(8)
 
@@ -1540,7 +1630,7 @@ Panel {
                 }
 
                 Button {
-                  visible: root.errorCode === "bad_credentials" || root.errorCode === "auth"
+                  visible: root.errorCode === "bad_credentials" || root.errorCode === "auth" || root.errorCode === "missing_credentials"
                   text: strings.t("setup.change")
                   bordered: true
                   foreground: root.fg

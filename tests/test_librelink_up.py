@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -1123,12 +1124,22 @@ class LogoutTests(unittest.TestCase):
         ]
         for path in state_files:
             L.atomic_write(path, "{}")
+        self.state.mkdir(parents=True, exist_ok=True)
+        temp_files = [
+            self.state / ".librelink-up-auth.json.tmp1",
+            self.state / ".librelink-up-cookies.txt.tmp2",
+        ]
+        for path in temp_files:
+            path.write_text("secret", encoding="utf-8")
+        keep = self.state / "unrelated.txt"
+        keep.write_text("keep", encoding="utf-8")
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(L.cmd_logout(), 0)
         self.assertEqual(json.loads(out.getvalue()), {"ok": True})
-        for path in [self.creds] + state_files:
+        for path in [self.creds] + state_files + temp_files:
             self.assertFalse(path.exists(), str(path))
+        self.assertTrue(keep.exists())
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(L.cmd_account_info(), 0)
@@ -1160,6 +1171,25 @@ class LogoutTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout), {"ok": True})
         self.assertFalse(self.creds.exists())
         self.assertFalse(cache.exists())
+
+
+    def test_account_info_maps_saved_host_to_region_code(self):
+        L.atomic_write(
+            self.creds,
+            json.dumps(
+                {
+                    "email": "a@example.com",
+                    "password": "secret",
+                    "region": "api-us.libreview.io",
+                }
+            ),
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(L.cmd_account_info(), 0)
+        info = json.loads(out.getvalue())
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["region"], "US")
 
 
 class DeadlineTests(unittest.TestCase):
@@ -1265,6 +1295,34 @@ class DeadlineTests(unittest.TestCase):
             # came close to the 15 s per-request timeout.
             self.assertEqual(calls, ["/llu/auth/login", "/llu/connections"])
 
+    def test_request_json_deadline_interrupts_blocking_dns_or_headers(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingOpener:
+            def open(self, request, timeout=None):
+                entered.set()
+                release.wait(5)
+                raise OSError("released")
+
+        started = time.monotonic()
+        try:
+            with self.assertRaises(L.ApiError) as ctx:
+                L.request_json(
+                    BlockingOpener(),
+                    "api-eu.libreview.io",
+                    "GET",
+                    "/llu/auth/login",
+                    {},
+                    deadline=time.monotonic() + 0.15,
+                )
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+        self.assertTrue(entered.wait(1))
+        self.assertEqual(ctx.exception.code, "network")
+        self.assertLess(elapsed, 1.0)
+
 
 class LockTests(unittest.TestCase):
     def setUp(self):
@@ -1330,16 +1388,182 @@ class LockTests(unittest.TestCase):
             )
             self.assertEqual(self.creds.read_text(encoding="utf-8"), before)
 
-        with mock.patch.object(L, "FETCH_DEADLINE_SECONDS", 0.08):
+        with mock.patch.object(L, "build_snapshot", return_value={"ok": True}) as build:
             out = io.StringIO()
-            with mock.patch.object(L, "build_snapshot") as build:
+            with redirect_stdout(out):
+                self.assertEqual(L.cmd_fetch(), 0)
+            build.assert_called_once()
+            self.assertEqual(json.loads(out.getvalue()), {"ok": True})
+
+class ConcurrencyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.state = base / "state"
+        self.creds = base / "config" / "librelink-up.json"
+        self.creds.parent.mkdir(parents=True)
+        self.creds.write_text(
+            json.dumps({"email": "user@example.com", "password": "pw", "region": "EU"}),
+            encoding="utf-8",
+        )
+        os.chmod(self.creds, 0o600)
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "LIBRELINK_UP_CONFIG": str(self.creds),
+                "LIBRELINK_UP_STATE_DIR": str(self.state),
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.state.mkdir(parents=True, exist_ok=True)
+
+    def test_fetch_does_not_hold_account_lock_while_network_is_blocked(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingOpener:
+            def open(self, request, timeout=None):
+                entered.set()
+                release.wait(5)
+                raise OSError("released")
+
+        events = []
+        original_emit = L.emit
+
+        def route_emit(payload):
+            if threading.current_thread() is threading.main_thread():
+                original_emit(payload)
+            else:
+                events.append(payload)
+
+        with (
+            mock.patch.object(L, "build_opener", return_value=BlockingOpener()),
+            mock.patch.object(L, "emit", side_effect=route_emit),
+        ):
+            fetch = threading.Thread(target=L.cmd_fetch)
+            fetch.start()
+            try:
+                self.assertTrue(entered.wait(2), "fetch did not start")
+                started = time.monotonic()
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(L.cmd_logout(), 0)
+                elapsed = time.monotonic() - started
+                self.assertEqual(json.loads(out.getvalue()), {"ok": True})
+                self.assertLess(elapsed, 1.0)
+                self.assertFalse(self.creds.exists())
+            finally:
+                release.set()
+                fetch.join(2)
+        self.assertFalse(fetch.is_alive())
+        self.assertEqual(events, [{"ok": False, "errorCode": "network"}])
+        self.assertFalse(L.cache_path().exists())
+        self.assertFalse(L.auth_path().exists())
+        self.assertFalse(L.cookie_path().exists())
+
+    def test_stale_fetch_discards_result_after_credentials_change(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def handle(request):
+            path = urllib.parse.urlsplit(request.full_url).path
+            calls.append(path)
+            if path == "/llu/auth/login":
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(5)
+                data = login_response()
+                data["data"]["authTicket"]["expires"] = NOW + 7200
+                return FakeResponse(data)
+            if path.endswith("/graph"):
+                return FakeResponse(
+                    {"status": 0, "data": {"connection": connection(), "graphData": []}}
+                )
+            return FakeResponse({"status": 0, "data": [connection()]})
+
+        events = []
+        original_emit = L.emit
+
+        def route_emit(payload):
+            if threading.current_thread() is threading.main_thread():
+                original_emit(payload)
+            else:
+                events.append(payload)
+
+        with (
+            mock.patch.object(L, "build_opener", return_value=FakeOpener(handle)),
+            mock.patch.object(L, "load_cookies", return_value=mock.Mock()),
+            mock.patch.object(L.time, "time", return_value=float(NOW)),
+            mock.patch.object(L, "emit", side_effect=route_emit),
+        ):
+            fetch = threading.Thread(target=L.cmd_fetch)
+            fetch.start()
+            try:
+                self.assertTrue(entered.wait(2), "fetch did not start")
+                payload = json.dumps(
+                    {
+                        "email": "new@example.com",
+                        "password": "new-pw",
+                        "region": "RU",
+                        "patientId": "",
+                    }
+                )
+                out = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO(payload + "\n")):
+                    with redirect_stdout(out):
+                        self.assertEqual(L.cmd_save_credentials(), 0)
+                self.assertEqual(json.loads(out.getvalue()), {"ok": True})
+            finally:
+                release.set()
+                fetch.join(2)
+        self.assertFalse(fetch.is_alive())
+        self.assertEqual(calls, ["/llu/auth/login"])
+        self.assertEqual(events, [{"ok": False, "errorCode": "auth"}])
+        self.assertFalse(L.cache_path().exists())
+        self.assertFalse(L.auth_path().exists())
+        self.assertFalse(L.cookie_path().exists())
+        saved = json.loads(self.creds.read_text(encoding="utf-8"))
+        self.assertEqual(saved["email"], "new@example.com")
+
+
+    def test_fetch_lock_wait_stays_within_deadline(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        fd = os.open(L.lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            def handle(request):
+                path = urllib.parse.urlsplit(request.full_url).path
+                if path == "/llu/auth/login":
+                    data = login_response()
+                    data["data"]["authTicket"]["expires"] = NOW + 7200
+                    return FakeResponse(data)
+                if path.endswith("/graph"):
+                    return FakeResponse(
+                        {"status": 0, "data": {"connection": connection(), "graphData": []}}
+                    )
+                return FakeResponse({"status": 0, "data": [connection()]})
+
+            out = io.StringIO()
+            with (
+                mock.patch.object(L, "build_opener", return_value=FakeOpener(handle)),
+                mock.patch.object(L, "load_cookies", return_value=mock.Mock()),
+                mock.patch.object(L.time, "time", return_value=float(NOW)),
+                mock.patch.object(L, "FETCH_DEADLINE_SECONDS", 0.25),
+            ):
+                started = time.monotonic()
                 with redirect_stdout(out):
                     self.assertEqual(L.cmd_fetch(), 0)
-            build.assert_not_called()
-            self.assertEqual(
-                json.loads(out.getvalue()), {"ok": False, "errorCode": "busy"}
-            )
-        self.assertFalse(L.cache_path().exists())
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.8)
+            self.assertEqual(json.loads(out.getvalue()), {"ok": False, "errorCode": "busy"})
+            self.assertFalse(L.cache_path().exists())
+            self.assertFalse(L.auth_path().exists())
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
 
 class VersionTests(unittest.TestCase):
@@ -1348,6 +1572,53 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(L.normalize_version(" 4.20.1 "), "4.20.1")
         self.assertEqual(L.normalize_version("bad"), L.API_VERSION)
         self.assertEqual(L.normalize_version(None, "4.16.0"), "4.16.0")
+
+    def test_build_snapshot_accepts_version_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            creds = base / "config" / "librelink-up.json"
+            creds.parent.mkdir(parents=True)
+            creds.write_text(
+                json.dumps(
+                    {"email": "user@example.com", "password": "pw", "region": "EU"}
+                ),
+                encoding="utf-8",
+            )
+            env = mock.patch.dict(
+                os.environ,
+                {
+                    "LIBRELINK_UP_CONFIG": str(creds),
+                    "LIBRELINK_UP_STATE_DIR": str(base / "state"),
+                },
+            )
+            env.start()
+            self.addCleanup(env.stop)
+            versions = []
+
+            def handle(request):
+                versions.append(request.get_header("Version"))
+                path = urllib.parse.urlsplit(request.full_url).path
+                if path == "/llu/auth/login":
+                    data = login_response()
+                    data["data"]["authTicket"]["expires"] = NOW + 7200
+                    return FakeResponse(data)
+                if path.endswith("/graph"):
+                    return FakeResponse(
+                        {"status": 0, "data": {"connection": connection(), "graphData": []}}
+                    )
+                return FakeResponse({"status": 0, "data": [connection()]})
+
+            with (
+                mock.patch.object(L, "build_opener", return_value=FakeOpener(handle)),
+                mock.patch.object(L, "load_cookies", return_value=mock.Mock()),
+                mock.patch.object(L.time, "time", return_value=float(NOW)),
+            ):
+                snapshot = L.build_snapshot(version_override="4.21.0")
+            self.assertTrue(snapshot["ok"])
+            self.assertEqual(versions, ["4.21.0", "4.21.0", "4.21.0"])
+            self.assertTrue(L.cache_path().exists())
+            saved = json.loads(creds.read_text(encoding="utf-8"))
+            self.assertNotIn("version", saved)
 
     def test_fetch_cli_passes_version_override(self):
         with mock.patch.object(L, "cmd_fetch", return_value=0) as cmd_fetch:

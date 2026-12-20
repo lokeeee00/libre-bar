@@ -25,6 +25,7 @@ import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -69,6 +70,7 @@ REGION_HOSTS = {
     "CN": "api-cn.myfreestyle.cn",
 }
 ALLOWED_HOSTS = frozenset(REGION_HOSTS.values())
+HOST_REGIONS = {host: code for code, host in REGION_HOSTS.items()}
 DEFAULT_HOST = REGION_HOSTS["EU"]
 PATIENT_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -250,6 +252,20 @@ def email_hash(email: str) -> str:
     return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
 
 
+def config_fingerprint(config: dict) -> str:
+    payload = json.dumps(
+        config, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def current_config_fingerprint() -> str | None:
+    try:
+        return config_fingerprint(load_config())
+    except ApiError:
+        return None
+
+
 # ---- Auth cache and cookies ------------------------------------------------
 
 
@@ -369,6 +385,17 @@ def require_time_left(deadline: float | None) -> float | None:
     return remaining
 
 
+def lock_wait(deadline: float | None, cap: float | None = None) -> float:
+    """Bound a lock wait by both LOCK_TIMEOUT_SECONDS and the fetch deadline."""
+    limit = LOCK_TIMEOUT_SECONDS if cap is None else min(LOCK_TIMEOUT_SECONDS, cap)
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ApiError("network")
+    return min(limit, remaining)
+
+
 def set_read_timeout(response, timeout: float) -> None:
     """Best-effort shrink of the socket timeout for the remaining deadline."""
     try:
@@ -388,59 +415,90 @@ def request_json(
 ) -> dict:
     if host not in ALLOWED_HOSTS:
         raise ApiError("unexpected")
-    url = "https://" + host + path
-    body = None
-    if payload is not None:
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    request = urllib.request.Request(url, data=body, method=method, headers=headers)
     remaining = require_time_left(deadline)
     timeout = (
         TIMEOUT_SECONDS
         if remaining is None
         else max(0.1, min(TIMEOUT_SECONDS, remaining))
     )
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            length = response.headers.get("Content-Length")
-            if length and length.isdigit() and int(length) > MAX_RESPONSE_BYTES:
-                raise ApiError("invalid_response")
-            chunks = []
-            total = 0
-            reader = getattr(response, "read1", None)
-            while True:
-                remaining = require_time_left(deadline)
-                if remaining is not None:
-                    set_read_timeout(response, min(TIMEOUT_SECONDS, remaining))
-                if reader is not None:
-                    chunk = reader(65536)
-                else:
-                    chunk = response.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_RESPONSE_BYTES:
-                    raise ApiError("invalid_response")
-                chunks.append(chunk)
-                if reader is None and len(chunk) < 65536:
-                    break
-            raw = b"".join(chunks)
-            encoding = (response.headers.get("Content-Encoding") or "").lower()
-    except urllib.error.HTTPError as error:
-        status = error.code
-        try:
-            error.close()
-        except Exception:
-            pass
-        if status == 429:
-            raise ApiError("rate_limited", status)
-        if status in (401, 403):
-            raise ApiError("auth", status)
-        if status == 404:
-            raise ApiError("no_connection", status)
-        raise ApiError("unexpected", status)
-    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, ValueError):
-        raise ApiError("network")
+    url = "https://" + host + path
+    body = None
+    if payload is not None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    request = urllib.request.Request(url, data=body, method=method, headers=headers)
+    outcome: dict = {}
 
+    def perform() -> None:
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                length = response.headers.get("Content-Length")
+                if length and length.isdigit() and int(length) > MAX_RESPONSE_BYTES:
+                    raise ApiError("invalid_response")
+                chunks = []
+                total = 0
+                reader = getattr(response, "read1", None)
+                while True:
+                    remaining = require_time_left(deadline)
+                    if remaining is not None:
+                        set_read_timeout(response, min(TIMEOUT_SECONDS, remaining))
+                    if reader is not None:
+                        chunk = reader(65536)
+                    else:
+                        chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
+                        raise ApiError("invalid_response")
+                    chunks.append(chunk)
+                    if reader is None and len(chunk) < 65536:
+                        break
+                outcome["raw"] = b"".join(chunks)
+                outcome["encoding"] = (
+                    response.headers.get("Content-Encoding") or ""
+                ).lower()
+        except BaseException as error:
+            outcome["error"] = error
+
+    # DNS resolution, connect and response headers are blocking C calls that
+    # socket timeouts do not interrupt reliably. Run the request in a daemon
+    # thread and wait only until the end-to-end deadline: a stuck call can
+    # then neither overrun the deadline nor keep the helper process alive.
+    worker = threading.Thread(target=perform, daemon=True)
+    worker.start()
+    if deadline is not None:
+        worker.join(max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            raise ApiError("network")
+    else:
+        worker.join()
+
+    error = outcome.get("error")
+    if error is not None:
+        if isinstance(error, urllib.error.HTTPError):
+            status = error.code
+            try:
+                error.close()
+            except Exception:
+                pass
+            if status == 429:
+                raise ApiError("rate_limited", status)
+            if status in (401, 403):
+                raise ApiError("auth", status)
+            if status == 404:
+                raise ApiError("no_connection", status)
+            raise ApiError("unexpected", status)
+        if isinstance(error, ApiError):
+            raise error
+        if isinstance(
+            error,
+            (urllib.error.URLError, TimeoutError, socket.timeout, OSError, ValueError),
+        ):
+            raise ApiError("network")
+        raise ApiError("unexpected")
+
+    raw = outcome.get("raw", b"")
+    encoding = outcome.get("encoding", "")
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ApiError("invalid_response")
     if encoding == "gzip":
@@ -590,11 +648,27 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
         deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
     config = load_config()
     config["version"] = normalize_version(version_override, config["version"])
+    fingerprint = config_fingerprint(config)
     now = int(time.time())
     digest = email_hash(config["email"])
     auth_file = auth_path()
     cookies_file = cookie_path()
     cache_file = cache_path()
+
+    def ensure_same_credentials() -> None:
+        """Abort a fetch whose account was signed out or replaced meanwhile."""
+        try:
+            current = load_config()
+            current["version"] = normalize_version(version_override, current["version"])
+        except ApiError:
+            raise ApiError("missing_credentials")
+        if config_fingerprint(current) != fingerprint:
+            raise ApiError("auth")
+
+    def discard_auth_cache() -> None:
+        with fetch_lock(wait_seconds=lock_wait(deadline)):
+            ensure_same_credentials()
+            remove_quietly(auth_file)
 
     jar = load_cookies(cookies_file)
     opener = build_opener(jar)
@@ -604,8 +678,7 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
         nonlocal auth
         if auth is None:
             auth = login(opener, config, config["region"], deadline=deadline)
-            write_auth(auth_file, auth, digest)
-            save_cookies(jar, cookies_file)
+            ensure_same_credentials()
         for attempt in range(2):
             try:
                 response = request_json(
@@ -622,14 +695,12 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
                 response = {"status": error.http_status}
             status = response.get("status")
             if status == 0:
-                save_cookies(jar, cookies_file)
                 return response.get("data")
             if status in (2, 401, 403):
-                remove_quietly(auth_file)
+                discard_auth_cache()
                 if attempt == 0:
                     auth = login(opener, config, config["region"], deadline=deadline)
-                    write_auth(auth_file, auth, digest)
-                    save_cookies(jar, cookies_file)
+                    ensure_same_credentials()
                     continue
                 raise ApiError("auth")
             if status == 429:
@@ -717,9 +788,15 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
         "targetHighMgdl": high,
         "graph": graph,
     }
-    atomic_write(
-        cache_file, json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
-    )
+    serialized = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+    # Commit the session and the readings together under a short lock, and only
+    # if the credentials still belong to the account this fetch started with.
+    with fetch_lock(wait_seconds=lock_wait(deadline)):
+        ensure_same_credentials()
+        if auth is not None:
+            write_auth(auth_file, auth, digest)
+            save_cookies(jar, cookies_file)
+        atomic_write(cache_file, serialized)
     return snapshot
 
 
@@ -782,37 +859,47 @@ def fetch_lock(wait_seconds=None):
                 pass
 
 
-def write_error_cache(code: str) -> None:
+_FINGERPRINT_UNSET = object()
+
+
+def write_error_cache(
+    code: str, expected_fingerprint=_FINGERPRINT_UNSET, deadline=None
+) -> None:
     """Publish an error to other bar instances only when no good cache exists."""
     path = cache_path()
     try:
-        existing = json.loads(read_bounded_text(path, MAX_CONFIG_BYTES))
-        if isinstance(existing, dict) and existing.get("ok") is True:
-            return
-    except (OSError, ValueError, UnicodeDecodeError, TypeError):
-        pass
-    try:
-        atomic_write(
-            path, json.dumps({"ok": False, "errorCode": code}, separators=(",", ":"))
-        )
-    except OSError:
+        wait_seconds = lock_wait(deadline, 0.5)
+        with fetch_lock(wait_seconds=wait_seconds):
+            if (
+                expected_fingerprint is not _FINGERPRINT_UNSET
+                and current_config_fingerprint() != expected_fingerprint
+            ):
+                return
+            try:
+                existing = json.loads(read_bounded_text(path, MAX_CONFIG_BYTES))
+                if isinstance(existing, dict) and existing.get("ok") is True:
+                    return
+            except (OSError, ValueError, UnicodeDecodeError, TypeError):
+                pass
+            atomic_write(
+                path,
+                json.dumps({"ok": False, "errorCode": code}, separators=(",", ":")),
+            )
+    except (ApiError, OSError):
         pass
 
 
 def cmd_fetch(version_override=None) -> int:
     deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
+    start_fingerprint = current_config_fingerprint()
     try:
-        with fetch_lock(wait_seconds=max(0.0, deadline - time.monotonic())):
-            try:
-                emit(build_snapshot(version_override, deadline=deadline))
-            except ApiError as error:
-                write_error_cache(error.code)
-                emit({"ok": False, "errorCode": error.code})
-            except Exception:
-                write_error_cache("unexpected")
-                emit({"ok": False, "errorCode": "unexpected"})
+        emit(build_snapshot(version_override, deadline=deadline))
     except ApiError as error:
+        write_error_cache(error.code, start_fingerprint, deadline)
         emit({"ok": False, "errorCode": error.code})
+    except Exception:
+        write_error_cache("unexpected", start_fingerprint, deadline)
+        emit({"ok": False, "errorCode": "unexpected"})
     return 0
 
 
@@ -822,6 +909,20 @@ MAX_STDIN_BYTES = 8192
 def clear_account_state() -> None:
     for path in (auth_path(), cookie_path(), cache_path(), alert_path()):
         remove_quietly(path)
+    # Remove temporary files left behind if a helper was killed with SIGTERM or
+    # SIGKILL in the middle of an atomic write (they can contain a token).
+    try:
+        entries = list(state_dir().iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.name.startswith(".librelink-up-"):
+            continue
+        try:
+            if not entry.is_dir():
+                entry.unlink()
+        except OSError:
+            pass
 
 
 def save_credentials_from_payload(payload) -> dict:
@@ -929,8 +1030,8 @@ def cmd_account_info() -> int:
         if isinstance(region_value, str):
             if region_value.strip().upper() in REGION_HOSTS:
                 region = region_value.strip().upper()
-            elif region_value.strip().lower() in ALLOWED_HOSTS:
-                region = region_value.strip().lower()
+            elif region_value.strip().lower() in HOST_REGIONS:
+                region = HOST_REGIONS[region_value.strip().lower()]
         patient_id = data.get("patientId")
         patient_id = (
             patient_id
