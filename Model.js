@@ -20,7 +20,7 @@ var ALERT_MAX_AGE_SECONDS = 30 * 60
 var MAX_ALERT_STATE_CHARS = 4096
 var ERROR_CODES = [
   "missing_credentials", "bad_credentials", "rate_limited", "network",
-  "auth", "no_connection", "invalid_response", "unexpected"
+  "auth", "no_connection", "invalid_response", "busy", "unexpected"
 ]
 var TREND_GLYPHS = { 1: "↓", 2: "↘", 3: "→", 4: "↗", 5: "↑" }
 var TREND_KEYS = {

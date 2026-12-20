@@ -69,6 +69,7 @@
   "form.error.invalid_input": "Could not read the form data.",
   "form.error.save_failed": "Could not save the sign-in details.",
   "form.error.unexpected": "Could not save the details. Try again.",
+  "form.error.busy": "Another refresh is still running. Try again.",
   "error.missing_credentials": "LibreLink Up account details are missing.",
   "error.bad_credentials": "LibreLink Up rejected the email or password. Check the account region.",
   "error.rate_limited": "Too many requests. Try again later.",
@@ -77,5 +78,6 @@
   "error.no_connection": "No sensor connection in the account.",
   "error.invalid_response": "Unexpected response from LibreLink Up.",
   "error.unexpected": "Could not fetch data.",
+  "error.busy": "Another refresh is still running. Try again.",
   "alerts.sound.warning": "Warning"
 }

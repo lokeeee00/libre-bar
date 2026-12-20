@@ -110,6 +110,7 @@ test("parseResult validates payloads and maps error codes", () => {
   assert.deepEqual(M.parseResult(""), { ok: false, errorCode: "invalid_response" });
   assert.deepEqual(M.parseResult("[]"), { ok: false, errorCode: "invalid_response" });
   assert.deepEqual(M.parseResult(JSON.stringify({ ok: false, errorCode: "bad_credentials" })), { ok: false, errorCode: "bad_credentials" });
+  assert.deepEqual(M.parseResult(JSON.stringify({ ok: false, errorCode: "busy" })), { ok: false, errorCode: "busy" });
   assert.deepEqual(M.parseResult(JSON.stringify({ ok: false, errorCode: "<b>boom</b>" })), { ok: false, errorCode: "unexpected" });
   assert.deepEqual(M.parseResult(JSON.stringify({ ok: true, current: { mgdl: "112", timestamp: 1 } })), { ok: false, errorCode: "invalid_response" });
   assert.equal(M.parseResult("x".repeat(300000)).ok, false);

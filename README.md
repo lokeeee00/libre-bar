@@ -160,8 +160,13 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
   analytics or third-party server.
 - Allowed HTTPS hosts are exactly the regional hosts in the table above
   (plus `api.libreview.io`). Redirects to other hosts or plain HTTP are
-  refused. Requests use a 15-second timeout and responses are limited to
-  2 MB; graph data is limited to the last 24 hours and at most 400 points.
+  refused. Each request has a 15-second socket timeout, a whole refresh has a
+  30-second end-to-end deadline (the panel adds a 35-second watchdog that
+  terminates a stuck helper), and responses are limited to 2 MB; graph data is
+  limited to the last 24 hours and at most 400 points. The helper lock wait is
+  bounded (5 seconds for sign-in changes, logout and `configure`), so a stalled
+  refresh cannot block them; the panel also cancels an in-flight refresh before
+  saving new credentials or signing out.
 - Auto-refresh is every 5 minutes by default (options: off, 1, 5, 10, 15),
   leader (primary screen) only. Change it with the auto-refresh button in the
   panel or the `refreshMinutes` setting; `0` disables periodic refresh. Data
@@ -252,6 +257,7 @@ omarchy plugin validate .
 | `auth` | Token rejected even after one re-login. |
 | `no_connection` | No shared sensor/patient connection found. |
 | `invalid_response` | Unexpected or oversized API response. |
+| `busy` | Another refresh is still running; try again. |
 | `unexpected` | Other error (e.g. unsupported client version; try updating `lluVersion`). |
 
 ## Limitations

@@ -177,7 +177,7 @@ Panel {
     var code = root.saveErrorCode
     if (code === "") return ""
     var allowed = ["invalid_email", "invalid_password", "invalid_region",
-      "invalid_patient_id", "invalid_input", "save_failed", "unexpected"]
+      "invalid_patient_id", "invalid_input", "save_failed", "busy", "unexpected"]
     if (allowed.indexOf(code) === -1) code = "unexpected"
     return strings.t("form.error." + code)
   }
@@ -254,6 +254,7 @@ Panel {
   }
 
   function finishFetch(raw) {
+    root.stopFetchWatchdogs()
     root.loading = false
     root.now = Date.now()
     // A fetch from before logout or from another account epoch must never
@@ -406,6 +407,9 @@ Panel {
       patientId: patientId,
       version: root.config.lluVersion
     })
+    // Stop an in-flight refresh before saving: it must not hold the helper lock
+    // or write the old account's cache while the new credentials are saved.
+    root.cancelFetch()
     saveProcess.running = true
   }
 
@@ -432,7 +436,7 @@ Panel {
     }
     var code = result && typeof result.errorCode === "string" ? result.errorCode : "unexpected"
     var allowed = ["invalid_email", "invalid_password", "invalid_region",
-      "invalid_patient_id", "invalid_input", "save_failed"]
+      "invalid_patient_id", "invalid_input", "save_failed", "busy"]
     if (allowed.indexOf(code) === -1) code = "unexpected"
     root.saveErrorCode = code
     Qt.callLater(function() { if (passwordField) passwordField.forceActiveFocus() })
@@ -455,6 +459,7 @@ Panel {
     root.alertStateLoaded = true
     root.lastNotifyExit = -1
     root.now = Date.now()
+    root.cancelFetch()
     logoutProcess.running = true
   }
 
@@ -478,8 +483,37 @@ Panel {
       root.enterSetup()
       return
     }
-    root.errorCode = "unexpected"
+    root.errorCode = parsed && typeof parsed.errorCode === "string" ? Model.normalizeErrorCode(parsed.errorCode) : "unexpected"
     root.hasFetched = true
+  }
+
+  // The helper bounds a whole refresh with its own deadline; these timers are
+  // the widget-side watchdog so a stuck process can never freeze loading or
+  // block future refreshes, logout and credential changes.
+  function stopFetchWatchdogs() {
+    fetchWatchdog.stop()
+    fetchKillTimer.stop()
+  }
+
+  function cancelFetch() {
+    fetchWatchdog.stop()
+    if (!fetchProcess.running) return
+    fetchProcess.epoch = -1
+    fetchProcess.signal(15)
+    fetchKillTimer.restart()
+  }
+
+  function onFetchWatchdog() {
+    if (!fetchProcess.running) return
+    fetchProcess.epoch = -1
+    fetchProcess.signal(15)
+    fetchKillTimer.restart()
+    root.loading = false
+    root.now = Date.now()
+    root.hasFetched = true
+    if (root.loggingOut || root.pendingRefresh) return
+    root.lastAttemptAt = 0
+    root.errorCode = "network"
   }
 
   function refresh() {
@@ -488,6 +522,8 @@ Panel {
     root.loading = true
     fetchProcess.epoch = root.accountEpoch
     fetchProcess.running = true
+    fetchKillTimer.stop()
+    fetchWatchdog.restart()
   }
 
   FileView {
@@ -574,6 +610,22 @@ Panel {
   Process {
     id: soundProcess
     onExited: function(exitCode) { root.lastSoundExit = exitCode }
+  }
+
+  Timer {
+    id: fetchWatchdog
+    interval: 35000
+    repeat: false
+    onTriggered: root.onFetchWatchdog()
+  }
+
+  Timer {
+    id: fetchKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      if (fetchProcess.running) fetchProcess.signal(9)
+    }
   }
 
   Timer {

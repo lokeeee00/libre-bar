@@ -1,3 +1,4 @@
+import fcntl
 import importlib.util
 import io
 import json
@@ -226,7 +227,9 @@ class LoginTests(unittest.TestCase):
     def test_login_redirects_to_region_host(self):
         calls = []
 
-        def fake_request(opener, host, method, path, headers, payload=None):
+        def fake_request(
+            opener, host, method, path, headers, payload=None, deadline=None
+        ):
             calls.append((host, method, path, headers, payload))
             if host == L.DEFAULT_HOST:
                 return {"status": 0, "data": {"redirect": True, "region": "US"}}
@@ -241,7 +244,9 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(calls[0][4], {"email": "user@example.com", "password": "pw"})
 
     def test_login_redirect_loop_is_bounded(self):
-        def fake_request(opener, host, method, path, headers, payload=None):
+        def fake_request(
+            opener, host, method, path, headers, payload=None, deadline=None
+        ):
             return {
                 "status": 0,
                 "data": {
@@ -452,7 +457,9 @@ class SnapshotTests(unittest.TestCase):
         }
 
     def fake_api(self, connections, graph, counter=None):
-        def fake_request(opener, host, method, path, headers, payload=None):
+        def fake_request(
+            opener, host, method, path, headers, payload=None, deadline=None
+        ):
             if counter is not None:
                 counter.append((method, path, host))
             if path == "/llu/auth/login":
@@ -562,7 +569,9 @@ class SnapshotTests(unittest.TestCase):
         # Third call: first connections request returns 401, helper logs in again and retries once.
         state = {"connections_calls": 0}
 
-        def fake_request(opener, host, method, path, headers, payload=None):
+        def fake_request(
+            opener, host, method, path, headers, payload=None, deadline=None
+        ):
             if path == "/llu/auth/login":
                 counter2.append((method, path, host))
                 data = login_response()
@@ -1011,11 +1020,27 @@ class SaveCredentialsTests(unittest.TestCase):
         )
 
     def test_saves_client_version_from_payload(self):
-        raw = json.dumps({"email": "user@example.com", "password": "secret", "region": "EU", "patientId": "", "version": "4.21.0"})
+        raw = json.dumps(
+            {
+                "email": "user@example.com",
+                "password": "secret",
+                "region": "EU",
+                "patientId": "",
+                "version": "4.21.0",
+            }
+        )
         self.assertEqual(self.run_cli(raw), {"ok": True})
         saved = json.loads(self.creds.read_text(encoding="utf-8"))
         self.assertEqual(saved["version"], "4.21.0")
-        raw2 = json.dumps({"email": "user@example.com", "password": "secret", "region": "EU", "patientId": "", "version": "bad"})
+        raw2 = json.dumps(
+            {
+                "email": "user@example.com",
+                "password": "secret",
+                "region": "EU",
+                "patientId": "",
+                "version": "bad",
+            }
+        )
         self.assertEqual(self.run_cli(raw2), {"ok": True})
         saved2 = json.loads(self.creds.read_text(encoding="utf-8"))
         self.assertEqual(saved2["version"], "4.21.0")
@@ -1083,7 +1108,9 @@ class LogoutTests(unittest.TestCase):
     def test_logout_removes_credentials_and_all_account_state(self):
         L.atomic_write(
             self.creds,
-            json.dumps({"email": "a@example.com", "password": "secret", "region": "RU"}),
+            json.dumps(
+                {"email": "a@example.com", "password": "secret", "region": "RU"}
+            ),
         )
         state_files = [
             self.state / name
@@ -1110,7 +1137,9 @@ class LogoutTests(unittest.TestCase):
     def test_logout_cli_dispatch(self):
         L.atomic_write(
             self.creds,
-            json.dumps({"email": "a@example.com", "password": "secret", "region": "RU"}),
+            json.dumps(
+                {"email": "a@example.com", "password": "secret", "region": "RU"}
+            ),
         )
         cache = self.state / "librelink-up-cache.json"
         L.atomic_write(cache, "{}")
@@ -1131,6 +1160,186 @@ class LogoutTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout), {"ok": True})
         self.assertFalse(self.creds.exists())
         self.assertFalse(cache.exists())
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_request_json_deadline_stops_slow_stream(self):
+        clock = {"now": 100.0}
+
+        class SlowResponse:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read1(self, size):
+                clock["now"] += 20.0
+                return b"x"
+
+        calls = []
+
+        class Opener:
+            def open(self, request, timeout=None):
+                calls.append(timeout)
+                return SlowResponse()
+
+        with mock.patch.object(L.time, "monotonic", side_effect=lambda: clock["now"]):
+            with self.assertRaises(L.ApiError) as ctx:
+                L.request_json(
+                    Opener(),
+                    "api-eu.libreview.io",
+                    "GET",
+                    "/llu/connections",
+                    {},
+                    deadline=130.0,
+                )
+        self.assertEqual(ctx.exception.code, "network")
+        self.assertEqual(len(calls), 1)
+        self.assertLessEqual(calls[0], L.TIMEOUT_SECONDS)
+
+    def test_request_json_expired_deadline_makes_no_request(self):
+        opener = mock.Mock()
+        with mock.patch.object(L.time, "monotonic", return_value=200.0):
+            with self.assertRaises(L.ApiError) as ctx:
+                L.request_json(
+                    opener,
+                    "api-eu.libreview.io",
+                    "GET",
+                    "/llu/connections",
+                    {},
+                    deadline=100.0,
+                )
+        self.assertEqual(ctx.exception.code, "network")
+        opener.open.assert_not_called()
+
+    def test_snapshot_end_to_end_deadline_bounds_multiple_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            creds = base / "config" / "librelink-up.json"
+            creds.parent.mkdir(parents=True)
+            creds.write_text(
+                json.dumps(
+                    {"email": "user@example.com", "password": "pw", "region": "EU"}
+                ),
+                encoding="utf-8",
+            )
+            env = mock.patch.dict(
+                os.environ,
+                {
+                    "LIBRELINK_UP_CONFIG": str(creds),
+                    "LIBRELINK_UP_STATE_DIR": str(base / "state"),
+                },
+            )
+            env.start()
+            self.addCleanup(env.stop)
+            clock = {"now": 100.0}
+            calls = []
+
+            def handle(request):
+                path = urllib.parse.urlsplit(request.full_url).path
+                calls.append(path)
+                clock["now"] += 20.0
+                if path == "/llu/auth/login":
+                    data = login_response()
+                    data["data"]["authTicket"]["expires"] = NOW + 7200
+                    return FakeResponse(data)
+                return FakeResponse({"status": 0, "data": [connection()]})
+
+            with (
+                mock.patch.object(L, "build_opener", return_value=FakeOpener(handle)),
+                mock.patch.object(L, "load_cookies", return_value=mock.Mock()),
+                mock.patch.object(L, "save_cookies"),
+                mock.patch.object(L.time, "time", return_value=float(NOW)),
+                mock.patch.object(
+                    L.time, "monotonic", side_effect=lambda: clock["now"]
+                ),
+            ):
+                with self.assertRaises(L.ApiError) as ctx:
+                    L.build_snapshot()
+            self.assertEqual(ctx.exception.code, "network")
+            # The whole refresh (30 s deadline) stops after login + connections;
+            # the graph request is never started even though no single request
+            # came close to the 15 s per-request timeout.
+            self.assertEqual(calls, ["/llu/auth/login", "/llu/connections"])
+
+
+class LockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.state = base / "state"
+        self.creds = base / "config" / "librelink-up.json"
+        self.creds.parent.mkdir(parents=True)
+        self.creds.write_text(
+            json.dumps({"email": "user@example.com", "password": "pw", "region": "EU"}),
+            encoding="utf-8",
+        )
+        os.chmod(self.creds, 0o600)
+        self.env = mock.patch.dict(
+            os.environ,
+            {
+                "LIBRELINK_UP_CONFIG": str(self.creds),
+                "LIBRELINK_UP_STATE_DIR": str(self.state),
+            },
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(L.lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        self.addCleanup(os.close, self.fd)
+
+    def test_fetch_lock_times_out_with_busy(self):
+        started = time.monotonic()
+        with mock.patch.object(L, "LOCK_TIMEOUT_SECONDS", 0.05):
+            with self.assertRaises(L.ApiError) as ctx:
+                with L.fetch_lock():
+                    pass
+        self.assertEqual(ctx.exception.code, "busy")
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_account_operations_report_busy_instead_of_waiting_forever(self):
+        before = self.creds.read_text(encoding="utf-8")
+        with mock.patch.object(L, "LOCK_TIMEOUT_SECONDS", 0.05):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(L.cmd_logout(), 0)
+            self.assertEqual(
+                json.loads(out.getvalue()), {"ok": False, "errorCode": "busy"}
+            )
+            self.assertEqual(self.creds.read_text(encoding="utf-8"), before)
+
+            out = io.StringIO()
+            payload = json.dumps(
+                {
+                    "email": "new@example.com",
+                    "password": "new-pw",
+                    "region": "RU",
+                    "patientId": "",
+                }
+            )
+            with mock.patch("sys.stdin", io.StringIO(payload + "\n")):
+                with redirect_stdout(out):
+                    self.assertEqual(L.cmd_save_credentials(), 0)
+            self.assertEqual(
+                json.loads(out.getvalue()), {"ok": False, "errorCode": "busy"}
+            )
+            self.assertEqual(self.creds.read_text(encoding="utf-8"), before)
+
+        with mock.patch.object(L, "FETCH_DEADLINE_SECONDS", 0.08):
+            out = io.StringIO()
+            with mock.patch.object(L, "build_snapshot") as build:
+                with redirect_stdout(out):
+                    self.assertEqual(L.cmd_fetch(), 0)
+            build.assert_not_called()
+            self.assertEqual(
+                json.loads(out.getvalue()), {"ok": False, "errorCode": "busy"}
+            )
+        self.assertFalse(L.cache_path().exists())
 
 
 class VersionTests(unittest.TestCase):

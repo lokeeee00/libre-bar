@@ -43,6 +43,9 @@ MGDL_PER_MMOL = 18.0182
 DEFAULT_LOW_MGDL = 70
 DEFAULT_HIGH_MGDL = 180
 TIMEOUT_SECONDS = 15
+FETCH_DEADLINE_SECONDS = 30
+LOCK_TIMEOUT_SECONDS = 5
+LOCK_POLL_SECONDS = 0.05
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_CONFIG_BYTES = 65_536
 MAX_GRAPH_POINTS = 400
@@ -70,12 +73,14 @@ DEFAULT_HOST = REGION_HOSTS["EU"]
 PATIENT_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
+
 def normalize_version(value, fallback: str = API_VERSION) -> str:
     if isinstance(value, str):
         version = value.strip()
         if VERSION_RE.match(version):
             return version
     return fallback
+
 
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 SPACE_RE = re.compile(r"\s+")
@@ -354,6 +359,24 @@ def api_headers(
     return headers
 
 
+def require_time_left(deadline: float | None) -> float | None:
+    """Raise a network timeout once the whole refresh deadline has passed."""
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ApiError("network")
+    return remaining
+
+
+def set_read_timeout(response, timeout: float) -> None:
+    """Best-effort shrink of the socket timeout for the remaining deadline."""
+    try:
+        response.fp.raw._sock.settimeout(max(0.1, timeout))
+    except Exception:
+        pass
+
+
 def request_json(
     opener,
     host: str,
@@ -361,6 +384,7 @@ def request_json(
     path: str,
     headers: dict,
     payload: dict | None = None,
+    deadline: float | None = None,
 ) -> dict:
     if host not in ALLOWED_HOSTS:
         raise ApiError("unexpected")
@@ -369,12 +393,37 @@ def request_json(
     if payload is not None:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     request = urllib.request.Request(url, data=body, method=method, headers=headers)
+    remaining = require_time_left(deadline)
+    timeout = (
+        TIMEOUT_SECONDS
+        if remaining is None
+        else max(0.1, min(TIMEOUT_SECONDS, remaining))
+    )
     try:
-        with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+        with opener.open(request, timeout=timeout) as response:
             length = response.headers.get("Content-Length")
             if length and length.isdigit() and int(length) > MAX_RESPONSE_BYTES:
                 raise ApiError("invalid_response")
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            chunks = []
+            total = 0
+            reader = getattr(response, "read1", None)
+            while True:
+                remaining = require_time_left(deadline)
+                if remaining is not None:
+                    set_read_timeout(response, min(TIMEOUT_SECONDS, remaining))
+                if reader is not None:
+                    chunk = reader(65536)
+                else:
+                    chunk = response.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    raise ApiError("invalid_response")
+                chunks.append(chunk)
+                if reader is None and len(chunk) < 65536:
+                    break
+            raw = b"".join(chunks)
             encoding = (response.headers.get("Content-Encoding") or "").lower()
     except urllib.error.HTTPError as error:
         status = error.code
@@ -402,6 +451,7 @@ def request_json(
             raise ApiError("invalid_response")
         if len(raw) > MAX_RESPONSE_BYTES:
             raise ApiError("invalid_response")
+    require_time_left(deadline)
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
@@ -414,7 +464,7 @@ def request_json(
 # ---- LibreLink Up flow -----------------------------------------------------
 
 
-def login(opener, config: dict, start_host: str) -> dict:
+def login(opener, config: dict, start_host: str, deadline: float | None = None) -> dict:
     host = start_host
     for attempt in range(2):
         try:
@@ -425,6 +475,7 @@ def login(opener, config: dict, start_host: str) -> dict:
                 "/llu/auth/login",
                 api_headers(config["version"]),
                 {"email": config["email"], "password": config["password"]},
+                deadline=deadline,
             )
         except ApiError as error:
             if error.http_status == 401:
@@ -534,7 +585,9 @@ def pick_connection(connections, wanted_patient_id: str) -> dict:
     return valid[0]
 
 
-def build_snapshot(version_override=None) -> dict:
+def build_snapshot(version_override=None, deadline=None) -> dict:
+    if deadline is None:
+        deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
     config = load_config()
     config["version"] = normalize_version(version_override, config["version"])
     now = int(time.time())
@@ -550,7 +603,7 @@ def build_snapshot(version_override=None) -> dict:
     def get_authenticated(path: str):
         nonlocal auth
         if auth is None:
-            auth = login(opener, config, config["region"])
+            auth = login(opener, config, config["region"], deadline=deadline)
             write_auth(auth_file, auth, digest)
             save_cookies(jar, cookies_file)
         for attempt in range(2):
@@ -561,6 +614,7 @@ def build_snapshot(version_override=None) -> dict:
                     "GET",
                     path,
                     api_headers(config["version"], auth["token"], auth["userId"]),
+                    deadline=deadline,
                 )
             except ApiError as error:
                 if error.http_status not in (401, 403):
@@ -573,7 +627,7 @@ def build_snapshot(version_override=None) -> dict:
             if status in (2, 401, 403):
                 remove_quietly(auth_file)
                 if attempt == 0:
-                    auth = login(opener, config, config["region"])
+                    auth = login(opener, config, config["region"], deadline=deadline)
                     write_auth(auth_file, auth, digest)
                     save_cookies(jar, cookies_file)
                     continue
@@ -677,17 +731,35 @@ def lock_path() -> Path:
 
 
 @contextlib.contextmanager
-def fetch_lock():
-    """Serialize fetches so an error cache write can never race a good one."""
+def fetch_lock(wait_seconds=None):
+    """Serialize state writes, but never wait unbounded on a stalled holder."""
+    if wait_seconds is None:
+        wait_seconds = LOCK_TIMEOUT_SECONDS
+    deadline = time.monotonic() + max(0.0, wait_seconds)
     fd = None
+    acquired = False
     try:
         lock_path().parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
         os.fchmod(fd, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except OSError:
-            pass
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ApiError("busy")
+                time.sleep(LOCK_POLL_SECONDS)
+            except OSError:
+                break
+    except ApiError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
     except OSError:
         if fd is not None:
             try:
@@ -699,6 +771,11 @@ def fetch_lock():
         yield
     finally:
         if fd is not None:
+            try:
+                if acquired:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
             try:
                 os.close(fd)
             except OSError:
@@ -723,15 +800,19 @@ def write_error_cache(code: str) -> None:
 
 
 def cmd_fetch(version_override=None) -> int:
-    with fetch_lock():
-        try:
-            emit(build_snapshot(version_override))
-        except ApiError as error:
-            write_error_cache(error.code)
-            emit({"ok": False, "errorCode": error.code})
-        except Exception:
-            write_error_cache("unexpected")
-            emit({"ok": False, "errorCode": "unexpected"})
+    deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
+    try:
+        with fetch_lock(wait_seconds=max(0.0, deadline - time.monotonic())):
+            try:
+                emit(build_snapshot(version_override, deadline=deadline))
+            except ApiError as error:
+                write_error_cache(error.code)
+                emit({"ok": False, "errorCode": error.code})
+            except Exception:
+                write_error_cache("unexpected")
+                emit({"ok": False, "errorCode": "unexpected"})
+    except ApiError as error:
+        emit({"ok": False, "errorCode": error.code})
     return 0
 
 
@@ -876,6 +957,8 @@ def cmd_logout() -> int:
             remove_quietly(credentials_path())
             clear_account_state()
         emit({"ok": True})
+    except ApiError as error:
+        emit({"ok": False, "errorCode": error.code})
     except Exception:
         emit({"ok": False, "errorCode": "unexpected"})
     return 0
@@ -991,9 +1074,13 @@ def cmd_configure(args) -> int:
     }
     if patient_id:
         config["patientId"] = patient_id
-    with fetch_lock():
-        atomic_write(path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
-        clear_account_state()
+    try:
+        with fetch_lock():
+            atomic_write(path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+            clear_account_state()
+    except ApiError:
+        print("Another refresh is still running. Try again.", file=sys.stderr)
+        return 1
     print(f"Saved LibreLink Up credentials to {path} (mode 0600).")
     print("Cached auth and readings were cleared; the next fetch logs in again.")
     return 0
