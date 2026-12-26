@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.lokeeee00.librelink",
   "name": "LibreLink Up",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "lokeeee00",
   "license": "MIT",
   "description": "Blood glucose reading, history graph and out-of-range alerts from LibreLink Up.",

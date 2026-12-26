@@ -177,7 +177,7 @@ test("evaluateAlert throttles out-of-range notifications", () => {
   assert.equal(r.notify, true);
   assert.equal(r.status, "high");
   assert.equal(r.reason, "out_of_range");
-  assert.deepEqual(r.state, { lastAlertAt: NOW, lastAlertedReadingAt: nowSec - 60, lastStatus: "high" });
+  assert.deepEqual(r.state, { lastAlertAt: NOW, lastAlertedReadingAt: nowSec - 60, lastStatus: "high", lastPatientId: "patient-a" });
   // Same reading timestamp is never re-notified, even after the cooldown.
   r = M.evaluateAlert(high(nowSec - 60), r.state, NOW + 31 * 60000, base);
   assert.equal(r.notify, false);
@@ -199,9 +199,9 @@ test("evaluateAlert throttles out-of-range notifications", () => {
   r = M.evaluateAlert(low, null, NOW, base);
   assert.equal(r.notify, true);
   assert.equal(r.status, "low");
-  assert.deepEqual(M.parseAlertState("bad"), { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "" });
-  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: -5, lastAlertedReadingAt: 1e99, lastStatus: "x" })), { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "" });
-  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low" })), { lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low" });
+  assert.deepEqual(M.parseAlertState("bad"), { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "", lastPatientId: "" });
+  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: -5, lastAlertedReadingAt: 1e99, lastStatus: "x" })), { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "", lastPatientId: "" });
+  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low" })), { lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low", lastPatientId: "" });
 });
 
 test("notification sink text is localized, bounded and markup-free", () => {
@@ -289,4 +289,79 @@ test("buildGraph appends the current measurement when graph is missing it", () =
   assert.equal(g.points.length, 2);
   assert.equal(g.points[1].mgdl, 120);
   assert.ok(g.current.x > g.points[0].x);
+});
+
+test("evaluateAlert covers cooldown boundaries, old readings, clock jumps and patient switches", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  const cfg = M.normalizeSettings({ alerts: true, alertMinutes: 5, lluVersion: "4.16.0" });
+  const high = (ts, mgdl = 250, patientId = "patient-a") => snapshot({
+    patient: { name: "Anna Test", patientId },
+    current: { mgdl, trendArrow: 4, timestamp: ts, isHigh: true, isLow: false },
+  });
+  let r = M.evaluateAlert(high(nowSec - 60), null, NOW, cfg);
+  assert.equal(r.notify, true);
+  assert.equal(M.evaluateAlert(high(nowSec - 60), r.state, NOW + 299999, cfg).reason, "same_reading");
+  // A new reading just inside, exactly at and just past the 5 minute boundary.
+  assert.equal(M.evaluateAlert(high(nowSec - 30), r.state, NOW + 299999, cfg).reason, "cooldown");
+  assert.equal(M.evaluateAlert(high(nowSec - 30), r.state, NOW + 300000, cfg).notify, true);
+  assert.equal(M.evaluateAlert(high(nowSec - 30), r.state, NOW + 300001, cfg).notify, true);
+  // A -> B -> A and an older reading after a newer alert never re-notify.
+  const b = M.evaluateAlert(high(nowSec - 30), r.state, NOW + 300000, cfg);
+  assert.equal(b.notify, true);
+  assert.equal(M.evaluateAlert(high(nowSec - 60), b.state, NOW + 900000, cfg).reason, "older_reading");
+  // 30 minute freshness boundary.
+  assert.equal(M.evaluateAlert(high(nowSec - 1800), null, NOW, cfg).notify, true);
+  assert.equal(M.evaluateAlert(high(nowSec - 1801), null, NOW, cfg).reason, "stale");
+  // Backwards clock does not reopen the cooldown; future timestamps stay quiet.
+  assert.equal(M.evaluateAlert(high(nowSec - 30), r.state, NOW - 60000, cfg).reason, "cooldown");
+  assert.equal(M.evaluateAlert(high(nowSec - 30), r.state, NOW - 3600000, cfg).notify, false);
+  assert.equal(M.evaluateAlert(high(nowSec + 3600), null, NOW, cfg).reason, "future");
+  // Switching patient resets the previous patient's cooldown.
+  assert.equal(M.evaluateAlert(high(nowSec - 30, 250, "patient-b"), r.state, NOW + 60000, cfg).notify, true);
+  assert.equal(M.evaluateAlert(high(nowSec - 30), r.state, NOW + 300000, cfg).notify, true);
+});
+
+// Lifecycle.js pure state-machine decisions used by Panel.qml.
+import { readFileSync as readLifecycle } from "node:fs";
+const lifecycleSource = readLifecycle(join(dirname(fileURLToPath(import.meta.url)), "..", "Lifecycle.js"), "utf8")
+  .replace(".pragma library", "");
+const Lifecycle = {};
+new Function("exports", lifecycleSource + `
+Object.assign(exports, {
+  validPid, fetchResultDisposition, pendingRefreshAction, refreshDecision,
+  alertStateIsNewer, canNotify,
+});`)(Lifecycle);
+
+test("lifecycle decisions cover process ordering, timeouts and account changes", () => {
+  assert.equal(Lifecycle.validPid(0), false);
+  assert.equal(Lifecycle.validPid(null), false);
+  assert.equal(Lifecycle.validPid(1234), true);
+  // Normal finish: apply; canceled/timed-out: ignore; save/new account: restart.
+  assert.equal(Lifecycle.fetchResultDisposition({ loggingOut: false, pendingRefresh: false, epoch: 2, accountEpoch: 2 }), "apply");
+  assert.equal(Lifecycle.fetchResultDisposition({ loggingOut: false, pendingRefresh: false, epoch: -1, accountEpoch: 2 }), "ignore");
+  assert.equal(Lifecycle.fetchResultDisposition({ loggingOut: false, pendingRefresh: true, epoch: -1, accountEpoch: 3 }), "restart");
+  assert.equal(Lifecycle.fetchResultDisposition({ loggingOut: true, pendingRefresh: false, epoch: 2, accountEpoch: 2 }), "ignore");
+  // Pending refresh waits for save/running process, clears on logout, starts when idle.
+  assert.equal(Lifecycle.pendingRefreshAction({ loggingOut: true, saving: false, pendingRefresh: true, running: false }), "clear");
+  assert.equal(Lifecycle.pendingRefreshAction({ loggingOut: false, saving: true, pendingRefresh: true, running: false }), "wait");
+  assert.equal(Lifecycle.pendingRefreshAction({ loggingOut: false, saving: false, pendingRefresh: true, running: true }), "wait");
+  assert.equal(Lifecycle.pendingRefreshAction({ loggingOut: false, saving: false, saveRunning: true, pendingRefresh: true, running: false }), "wait");
+  assert.equal(Lifecycle.pendingRefreshAction({ loggingOut: false, saving: false, logoutRunning: true, pendingRefresh: true, running: false }), "clear");
+  assert.equal(Lifecycle.pendingRefreshAction({ loggingOut: false, saving: false, pendingRefresh: true, running: false }), "start");
+  assert.equal(Lifecycle.pendingRefreshAction({ loggingOut: false, saving: false, pendingRefresh: false, running: false }), "none");
+  // Refresh during save/timeout queues; during active same-account fetch coalesces.
+  assert.equal(Lifecycle.refreshDecision({ loggingOut: true, saving: false, running: false, epoch: -1, accountEpoch: 0 }), "ignore");
+  assert.equal(Lifecycle.refreshDecision({ loggingOut: false, saving: true, running: false, epoch: -1, accountEpoch: 0 }), "queue");
+  assert.equal(Lifecycle.refreshDecision({ loggingOut: false, saving: false, saveRunning: true, running: false, epoch: -1, accountEpoch: 0 }), "queue");
+  assert.equal(Lifecycle.refreshDecision({ loggingOut: false, saving: false, logoutRunning: true, running: false, epoch: -1, accountEpoch: 0 }), "ignore");
+  assert.equal(Lifecycle.refreshDecision({ loggingOut: false, saving: false, running: true, epoch: -1, accountEpoch: 0 }), "queue");
+  assert.equal(Lifecycle.refreshDecision({ loggingOut: false, saving: false, running: true, epoch: 0, accountEpoch: 0 }), "ignore");
+  assert.equal(Lifecycle.refreshDecision({ loggingOut: false, saving: false, running: false, epoch: -1, accountEpoch: 0 }), "start");
+  // Alert file reloads never roll back a newer claimed cooldown.
+  assert.equal(Lifecycle.alertStateIsNewer({ lastAlertAt: 200, lastAlertedReadingAt: 10 }, { lastAlertAt: 100, lastAlertedReadingAt: 10 }), true);
+  assert.equal(Lifecycle.alertStateIsNewer({ lastAlertAt: 100, lastAlertedReadingAt: 10 }, { lastAlertAt: 200, lastAlertedReadingAt: 10 }), false);
+  assert.equal(Lifecycle.alertStateIsNewer({ lastAlertAt: 100, lastAlertedReadingAt: 10 }, { lastAlertAt: 100, lastAlertedReadingAt: 20 }), false);
+  assert.equal(Lifecycle.canNotify({ isLeader: true, saving: false, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), true);
+  assert.equal(Lifecycle.canNotify({ isLeader: false, saving: false, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), false);
+  assert.equal(Lifecycle.canNotify({ isLeader: true, saving: true, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), false);
 });

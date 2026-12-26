@@ -22,7 +22,9 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -74,6 +76,7 @@ HOST_REGIONS = {host: code for code, host in REGION_HOSTS.items()}
 DEFAULT_HOST = REGION_HOSTS["EU"]
 PATIENT_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+SESSION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def normalize_version(value, fallback: str = API_VERSION) -> str:
@@ -133,31 +136,60 @@ def alert_path() -> Path:
     return state_dir() / "librelink-up-alerts.json"
 
 
+def meta_path() -> Path:
+    return state_dir() / "librelink-up-meta.json"
+
+
+def _fsync_directory(path: Path) -> None:
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(str(path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
 def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(
-        dir=str(path.parent), prefix="." + path.name + ".", text=True
+        dir=str(path.parent), prefix="." + path.name + ".tmp-", text=True
     )
+    tmp_path: Path | None = Path(tmp)
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        with handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        tmp_path = None
+        _fsync_directory(path.parent)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
         raise
 
 
-def remove_quietly(path: Path) -> None:
-    try:
-        path.unlink()
-    except OSError:
-        pass
+def new_session_id() -> str:
+    return secrets.token_hex(16)
 
 
 # ---- Validation helpers ----------------------------------------------------
@@ -220,15 +252,7 @@ def parse_factory_timestamp(value) -> int | None:
     return None
 
 
-def load_config() -> dict:
-    path = credentials_path()
-    try:
-        raw = read_bounded_text(path, MAX_CONFIG_BYTES)
-        data = json.loads(raw)
-    except (OSError, ValueError, UnicodeDecodeError, TypeError):
-        raise ApiError("missing_credentials")
-    if not isinstance(data, dict):
-        raise ApiError("missing_credentials")
+def _config_from_data(data: dict) -> dict:
     email = data.get("email")
     password = data.get("password")
     if not isinstance(email, str) or not email.strip() or len(email) > 254:
@@ -239,13 +263,34 @@ def load_config() -> dict:
     if not isinstance(patient_id, str) or not PATIENT_ID_RE.match(patient_id):
         patient_id = ""
     version = normalize_version(data.get("version"))
-    return {
+    config = {
         "email": email.strip(),
         "password": password,
         "region": resolve_host(data.get("region")),
         "patientId": patient_id,
         "version": version,
     }
+    session_id = data.get("sessionId")
+    if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
+        config["sessionId"] = session_id
+    return config
+
+
+def load_config_record() -> tuple[dict, dict]:
+    path = credentials_path()
+    try:
+        raw = read_bounded_text(path, MAX_CONFIG_BYTES)
+        data = json.loads(raw)
+    except (OSError, ValueError, UnicodeDecodeError, TypeError):
+        raise ApiError("missing_credentials")
+    if not isinstance(data, dict):
+        raise ApiError("missing_credentials")
+    return _config_from_data(data), data
+
+
+def load_config() -> dict:
+    config, _ = load_config_record()
+    return config
 
 
 def email_hash(email: str) -> str:
@@ -269,7 +314,12 @@ def current_config_fingerprint() -> str | None:
 # ---- Auth cache and cookies ------------------------------------------------
 
 
-def read_auth(path: Path, expected_email_hash: str) -> dict | None:
+def read_auth(
+    path: Path,
+    expected_email_hash: str,
+    expected_session_id: str | None = None,
+    allow_legacy: bool = False,
+) -> dict | None:
     try:
         data = json.loads(read_bounded_text(path, MAX_CONFIG_BYTES))
     except (OSError, ValueError, UnicodeDecodeError, TypeError):
@@ -281,6 +331,7 @@ def read_auth(path: Path, expected_email_hash: str) -> dict | None:
     expires = data.get("expires")
     host = data.get("host")
     stored_hash = data.get("emailHash")
+    stored_session = data.get("sessionId")
     if not isinstance(token, str) or not token or len(token) > 4096:
         return None
     if not isinstance(user_id, str) or not user_id or len(user_id) > 128:
@@ -289,22 +340,48 @@ def read_auth(path: Path, expected_email_hash: str) -> dict | None:
         return None
     if host not in ALLOWED_HOSTS or stored_hash != expected_email_hash:
         return None
-    return {"token": token, "userId": user_id, "expires": int(expires), "host": host}
+    if expected_session_id is not None:
+        if stored_session is None:
+            if not allow_legacy:
+                return None
+        elif stored_session != expected_session_id:
+            return None
+    elif stored_session is not None and (
+        not isinstance(stored_session, str) or not SESSION_ID_RE.match(stored_session)
+    ):
+        return None
+    obtained_at = data.get("obtainedAt")
+    if not valid_number(obtained_at, 0, 10**20):
+        obtained_at = 0
+    return {
+        "token": token,
+        "userId": user_id,
+        "expires": int(expires),
+        "host": host,
+        "sessionId": stored_session,
+        "obtainedAt": int(obtained_at),
+    }
 
 
-def write_auth(path: Path, auth: dict, digest: str) -> None:
+def write_auth(
+    path: Path, auth: dict, digest: str, session_id: str | None = None
+) -> None:
+    payload = {
+        "token": auth["token"],
+        "userId": auth["userId"],
+        "expires": auth["expires"],
+        "host": auth["host"],
+        "emailHash": digest,
+    }
+    actual_session = session_id or auth.get("sessionId")
+    if isinstance(actual_session, str) and SESSION_ID_RE.match(actual_session):
+        payload["sessionId"] = actual_session
+    obtained_at = auth.get("obtainedAt")
+    if valid_number(obtained_at, 0, 10**20) and obtained_at > 0:
+        payload["obtainedAt"] = int(obtained_at)
     atomic_write(
         path,
-        json.dumps(
-            {
-                "token": auth["token"],
-                "userId": auth["userId"],
-                "expires": auth["expires"],
-                "host": auth["host"],
-                "emailHash": digest,
-            },
-            separators=(",", ":"),
-        ),
+        json.dumps(payload, separators=(",", ":")),
     )
 
 
@@ -319,22 +396,34 @@ def load_cookies(path: Path) -> http.cookiejar.MozillaCookieJar:
 
 
 def save_cookies(jar: http.cookiejar.MozillaCookieJar, path: Path) -> None:
-    tmp = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent), prefix="." + path.name + ".tmp-", text=True
+    )
+    tmp_path: Path | None = Path(tmp)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(
-            dir=str(path.parent), prefix="." + path.name + ".", text=True
-        )
+        os.fchmod(fd, 0o600)
         os.close(fd)
+        fd = -1
         jar.save(tmp, ignore_discard=True, ignore_expires=True)
         os.chmod(tmp, 0o600)
+        with open(tmp, "rb") as handle:
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
-        tmp = None
-    except OSError:
-        pass
-    finally:
-        if tmp is not None:
-            remove_quietly(Path(tmp))
+        tmp_path = None
+        _fsync_directory(path.parent)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 # ---- HTTPS client ----------------------------------------------------------
@@ -577,6 +666,7 @@ def login(opener, config: dict, start_host: str, deadline: float | None = None) 
                 "userId": user_id,
                 "expires": int(expires),
                 "host": host,
+                "obtainedAt": int(time.time_ns()),
             }
         if status == 2:
             raise ApiError("bad_credentials")
@@ -643,50 +733,233 @@ def pick_connection(connections, wanted_patient_id: str) -> dict:
     return valid[0]
 
 
+def _read_cache_snapshot(path: Path) -> dict | None:
+    try:
+        data = json.loads(read_bounded_text(path, MAX_CONFIG_BYTES))
+    except (OSError, ValueError, UnicodeDecodeError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _valid_cached_snapshot(data: dict, now: int) -> bool:
+    if data.get("ok") is not True:
+        return False
+    patient = data.get("patient")
+    current = data.get("current")
+    if not isinstance(patient, dict) or not isinstance(current, dict):
+        return False
+    patient_id = patient.get("patientId")
+    if not isinstance(patient_id, str) or not PATIENT_ID_RE.match(patient_id):
+        return False
+    if not valid_number(current.get("mgdl"), 10, 1000):
+        return False
+    timestamp = current.get("timestamp")
+    if not valid_number(timestamp, 1577836800, now + 600):
+        return False
+    if not isinstance(data.get("graph"), list):
+        return False
+    return True
+
+
+def allocate_fetch_seq(session_id: str) -> int:
+    """Allocate a session-monotonic ordinal under the account lock."""
+    path = meta_path()
+    next_seq = 1
+    existing = _read_cache_snapshot(path)
+    if (
+        existing is not None
+        and existing.get("sessionId") == session_id
+        and valid_number(existing.get("nextFetchSeq"), 1, 10**15)
+    ):
+        next_seq = int(existing["nextFetchSeq"])
+    seq = next_seq
+    atomic_write(
+        path,
+        json.dumps(
+            {"sessionId": session_id, "nextFetchSeq": seq + 1},
+            separators=(",", ":"),
+        ),
+    )
+    return seq
+
+
+_INTERNAL_SNAPSHOT_KEYS = ("_sessionId", "_fetchSeq")
+
+
+def public_snapshot(snapshot: dict) -> dict:
+    return {
+        key: value
+        for key, value in snapshot.items()
+        if key not in _INTERNAL_SNAPSHOT_KEYS
+    }
+
+
 def build_snapshot(version_override=None, deadline=None) -> dict:
     if deadline is None:
         deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
-    config = load_config()
-    config["version"] = normalize_version(version_override, config["version"])
-    fingerprint = config_fingerprint(config)
-    now = int(time.time())
-    digest = email_hash(config["email"])
+    require_time_left(deadline)
     auth_file = auth_path()
     cookies_file = cookie_path()
     cache_file = cache_path()
 
-    def ensure_same_credentials() -> None:
-        """Abort a fetch whose account was signed out or replaced meanwhile."""
+    # Capture the account session, migrate legacy configs once, adopt a legacy
+    # auth cache only during that migration, and allocate a start ordinal. All
+    # of this happens under a short lock; the network runs unlocked.
+    with fetch_lock(wait_seconds=lock_wait(deadline), deadline=deadline):
+        require_time_left(deadline)
+        # Any temp file present while we hold the account lock is a remnant of
+        # a killed helper; remove only our own known temp names.
+        stale_errors: list[OSError] = []
+        _cleanup_temp_entries(
+            state_dir(),
+            (
+                auth_file.name,
+                cookies_file.name,
+                cache_file.name,
+                alert_path().name,
+                meta_path().name,
+            ),
+            stale_errors,
+        )
+        _cleanup_temp_entries(
+            credentials_path().parent,
+            (credentials_path().name,),
+            stale_errors,
+        )
+        config, raw_config = load_config_record()
+        config["version"] = normalize_version(version_override, config["version"])
+        migrated = False
+        if "sessionId" not in config:
+            config["sessionId"] = new_session_id()
+            raw_config["sessionId"] = config["sessionId"]
+            atomic_write(
+                credentials_path(),
+                json.dumps(raw_config, indent=2, ensure_ascii=False) + "\n",
+            )
+            migrated = True
+        session_id = config["sessionId"]
+        fingerprint = config_fingerprint(config)
+        digest = email_hash(config["email"])
+        fetch_seq = allocate_fetch_seq(session_id)
+        stored_auth = read_auth(
+            auth_file, digest, session_id, allow_legacy=migrated
+        )
+        if stored_auth is not None and stored_auth.get("sessionId") != session_id:
+            write_auth(auth_file, stored_auth, digest, session_id)
+            stored_auth["sessionId"] = session_id
+
+    now = int(time.time())
+
+    def ensure_same_credentials() -> dict:
+        """Abort a fetch whose account session was signed out or replaced."""
         try:
-            current = load_config()
-            current["version"] = normalize_version(version_override, current["version"])
+            current, _ = load_config_record()
         except ApiError:
             raise ApiError("missing_credentials")
-        if config_fingerprint(current) != fingerprint:
+        current["version"] = normalize_version(
+            version_override, current["version"]
+        )
+        if (
+            current.get("sessionId") != session_id
+            or config_fingerprint(current) != fingerprint
+        ):
             raise ApiError("auth")
-
-    def discard_auth_cache() -> None:
-        with fetch_lock(wait_seconds=lock_wait(deadline)):
-            ensure_same_credentials()
-            remove_quietly(auth_file)
+        return current
 
     jar = load_cookies(cookies_file)
     opener = build_opener(jar)
-    auth = read_auth(auth_file, digest)
+    auth = stored_auth
+
+    def reload_cookies_from_disk() -> None:
+        if not isinstance(jar, http.cookiejar.MozillaCookieJar):
+            return
+        if not cookies_file.exists():
+            return
+        try:
+            jar.load(str(cookies_file), ignore_discard=True, ignore_expires=True)
+        except (OSError, http.cookiejar.LoadError):
+            pass
+
+    def load_current_auth_locked() -> dict | None:
+        ensure_same_credentials()
+        require_time_left(deadline)
+        return read_auth(auth_file, digest, session_id)
+
+    def ensure_login() -> dict:
+        """Serialize logins across processes without holding the account lock
+        during the network request."""
+        nonlocal auth
+        require_time_left(deadline)
+        with login_lock(deadline):
+            # Another fetch may have refreshed the token while we waited.
+            with fetch_lock(wait_seconds=lock_wait(deadline), deadline=deadline):
+                current = load_current_auth_locked()
+            if current is not None:
+                auth = current
+                reload_cookies_from_disk()
+                return auth
+            require_time_left(deadline)
+            fresh = login(
+                opener, config, config["region"], deadline=deadline
+            )
+            with fetch_lock(wait_seconds=lock_wait(deadline), deadline=deadline):
+                ensure_same_credentials()
+                require_time_left(deadline)
+                existing = read_auth(auth_file, digest, session_id)
+                if (
+                    existing is not None
+                    and existing.get("obtainedAt", 0) > fresh.get("obtainedAt", 0)
+                ):
+                    auth = existing
+                    return auth
+                save_cookies(jar, cookies_file)
+                write_auth(auth_file, fresh, digest, session_id)
+            auth = fresh
+            return auth
+
+    def invalidate_auth_if_matches(failed: dict) -> dict | None:
+        """Remove the cached session only if it still belongs to the token
+        that received 401/403. Return a newer concurrent auth if one exists."""
+        with fetch_lock(wait_seconds=lock_wait(deadline), deadline=deadline):
+            ensure_same_credentials()
+            current = read_auth(auth_file, digest, session_id)
+            if current is None:
+                return None
+            if (
+                current["token"] != failed["token"]
+                or current["host"] != failed["host"]
+                or current.get("obtainedAt", 0) != failed.get("obtainedAt", 0)
+            ):
+                return current
+            require_time_left(deadline)
+            errors: list[OSError] = []
+            for path in (auth_file, cookies_file):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    errors.append(error)
+            if errors:
+                raise ApiError("unexpected")
+            return None
 
     def get_authenticated(path: str):
         nonlocal auth
-        if auth is None:
-            auth = login(opener, config, config["region"], deadline=deadline)
-            ensure_same_credentials()
         for attempt in range(2):
+            ensure_same_credentials()
+            if auth is None:
+                ensure_login()
+            failed = auth
             try:
                 response = request_json(
                     opener,
-                    auth["host"],
+                    failed["host"],
                     "GET",
                     path,
-                    api_headers(config["version"], auth["token"], auth["userId"]),
+                    api_headers(
+                        config["version"], failed["token"], failed["userId"]
+                    ),
                     deadline=deadline,
                 )
             except ApiError as error:
@@ -697,10 +970,19 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
             if status == 0:
                 return response.get("data")
             if status in (2, 401, 403):
-                discard_auth_cache()
+                current = invalidate_auth_if_matches(failed)
+                if current is not None and (
+                    current.get("token") != failed.get("token")
+                    or current.get("obtainedAt", 0) != failed.get("obtainedAt", 0)
+                ):
+                    auth = current
+                    reload_cookies_from_disk()
+                    if attempt == 0:
+                        continue
+                    raise ApiError("auth")
                 if attempt == 0:
-                    auth = login(opener, config, config["region"], deadline=deadline)
-                    ensure_same_credentials()
+                    auth = None
+                    ensure_login()
                     continue
                 raise ApiError("auth")
             if status == 429:
@@ -787,18 +1069,52 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
         "targetLowMgdl": low,
         "targetHighMgdl": high,
         "graph": graph,
+        "_sessionId": session_id,
+        "_fetchSeq": fetch_seq,
     }
     serialized = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
-    # Commit the session and the readings together under a short lock, and only
-    # if the credentials still belong to the account this fetch started with.
-    with fetch_lock(wait_seconds=lock_wait(deadline)):
+    # Commit cookies and the reading together under a short lock, guarded by
+    # the account session and a per-patient recency check.
+    with fetch_lock(wait_seconds=lock_wait(deadline), deadline=deadline):
         ensure_same_credentials()
-        if auth is not None:
-            write_auth(auth_file, auth, digest)
-            save_cookies(jar, cookies_file)
-        atomic_write(cache_file, serialized)
-    return snapshot
-
+        require_time_left(deadline)
+        current_auth = read_auth(auth_file, digest, session_id)
+        accepted = True
+        existing = _read_cache_snapshot(cache_file)
+        if existing is not None and _valid_cached_snapshot(existing, now):
+            existing_session = existing.get("_sessionId")
+            if existing_session in (None, session_id):
+                existing_current = existing.get("current")
+                existing_patient = existing.get("patient")
+                existing_ts = int(existing_current.get("timestamp"))
+                existing_pid = existing_patient.get("patientId")
+                existing_seq = existing.get("_fetchSeq")
+                if not isinstance(existing_seq, int) or isinstance(existing_seq, bool):
+                    existing_seq = -1
+                incoming_pid = snapshot["patient"]["patientId"]
+                incoming_ts = snapshot["current"]["timestamp"]
+                if existing_pid == incoming_pid and existing_ts > 0:
+                    if incoming_ts < existing_ts:
+                        accepted = False
+                    elif incoming_ts == existing_ts and existing_seq > fetch_seq:
+                        accepted = False
+                elif existing_pid != incoming_pid and existing_seq > fetch_seq:
+                    accepted = False
+        if accepted:
+            auth_matches = (
+                auth is not None
+                and current_auth is not None
+                and current_auth["token"] == auth["token"]
+                and current_auth["host"] == auth["host"]
+                and current_auth.get("obtainedAt", 0) == auth.get("obtainedAt", 0)
+            )
+            if auth_matches:
+                require_time_left(deadline)
+                save_cookies(jar, cookies_file)
+            require_time_left(deadline)
+            atomic_write(cache_file, serialized)
+            return snapshot
+        return existing
 
 # ---- CLI -------------------------------------------------------------------
 
@@ -807,43 +1123,58 @@ def lock_path() -> Path:
     return state_dir() / "librelink-up.lock"
 
 
+def login_lock_path() -> Path:
+    return state_dir() / "librelink-up-login.lock"
+
+
 @contextlib.contextmanager
-def fetch_lock(wait_seconds=None):
-    """Serialize state writes, but never wait unbounded on a stalled holder."""
+def _file_lock(path: Path, wait_seconds=None, deadline=None):
     if wait_seconds is None:
         wait_seconds = LOCK_TIMEOUT_SECONDS
-    deadline = time.monotonic() + max(0.0, wait_seconds)
+    now = time.monotonic()
+    end = now + max(0.0, wait_seconds)
+    if deadline is not None:
+        end = min(end, deadline)
     fd = None
     acquired = False
     try:
-        lock_path().parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
-        os.fchmod(fd, 0o600)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.fchmod(fd, 0o600)
+        except OSError as error:
+            raise ApiError("unexpected") from error
         while True:
+            current = time.monotonic()
+            if deadline is not None and current >= deadline:
+                raise ApiError("busy")
+            if current > end:
+                raise ApiError("busy")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
                     raise ApiError("busy")
-                time.sleep(LOCK_POLL_SECONDS)
-            except OSError:
-                break
-    except ApiError:
+                time.sleep(min(LOCK_POLL_SECONDS, remaining))
+            except OSError as error:
+                raise ApiError("unexpected") from error
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ApiError("busy")
+    except BaseException:
         if fd is not None:
+            try:
+                if acquired:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
             try:
                 os.close(fd)
             except OSError:
                 pass
         raise
-    except OSError:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            fd = None
     try:
         yield
     finally:
@@ -859,6 +1190,24 @@ def fetch_lock(wait_seconds=None):
                 pass
 
 
+@contextlib.contextmanager
+def fetch_lock(wait_seconds=None, deadline=None):
+    """Serialize account state writes, but never wait unbounded."""
+    with _file_lock(lock_path(), wait_seconds=wait_seconds, deadline=deadline):
+        yield
+
+
+@contextlib.contextmanager
+def login_lock(deadline=None):
+    """Serialize login network requests separately from the account lock."""
+    with _file_lock(
+        login_lock_path(),
+        wait_seconds=TIMEOUT_SECONDS * 2 + LOCK_TIMEOUT_SECONDS,
+        deadline=deadline,
+    ):
+        yield
+
+
 _FINGERPRINT_UNSET = object()
 
 
@@ -866,21 +1215,24 @@ def write_error_cache(
     code: str, expected_fingerprint=_FINGERPRINT_UNSET, deadline=None
 ) -> None:
     """Publish an error to other bar instances only when no good cache exists."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return
     path = cache_path()
     try:
         wait_seconds = lock_wait(deadline, 0.5)
-        with fetch_lock(wait_seconds=wait_seconds):
+        with fetch_lock(wait_seconds=wait_seconds, deadline=deadline):
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             if (
                 expected_fingerprint is not _FINGERPRINT_UNSET
                 and current_config_fingerprint() != expected_fingerprint
             ):
                 return
-            try:
-                existing = json.loads(read_bounded_text(path, MAX_CONFIG_BYTES))
-                if isinstance(existing, dict) and existing.get("ok") is True:
-                    return
-            except (OSError, ValueError, UnicodeDecodeError, TypeError):
-                pass
+            existing = _read_cache_snapshot(path)
+            if existing is not None and existing.get("ok") is True:
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             atomic_write(
                 path,
                 json.dumps({"ok": False, "errorCode": code}, separators=(",", ":")),
@@ -893,7 +1245,7 @@ def cmd_fetch(version_override=None) -> int:
     deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
     start_fingerprint = current_config_fingerprint()
     try:
-        emit(build_snapshot(version_override, deadline=deadline))
+        emit(public_snapshot(build_snapshot(version_override, deadline=deadline)))
     except ApiError as error:
         write_error_cache(error.code, start_fingerprint, deadline)
         emit({"ok": False, "errorCode": error.code})
@@ -906,23 +1258,90 @@ def cmd_fetch(version_override=None) -> int:
 MAX_STDIN_BYTES = 8192
 
 
-def clear_account_state() -> None:
-    for path in (auth_path(), cookie_path(), cache_path(), alert_path()):
-        remove_quietly(path)
-    # Remove temporary files left behind if a helper was killed with SIGTERM or
-    # SIGKILL in the middle of an atomic write (they can contain a token).
+_TEMP_SUFFIX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+def _is_plugin_temp_name(name: str, file_name: str) -> bool:
+    prefix = "." + file_name + "."
+    if not name.startswith(prefix):
+        return False
+    suffix = name[len(prefix):]
+    if suffix.startswith("tmp"):
+        return True
+    # Legacy tempfile.mkstemp(names) suffix was exactly 8 random chars.
+    return len(suffix) == 8 and all(char in _TEMP_SUFFIX_CHARS for char in suffix)
+
+
+def _cleanup_temp_entries(
+    directory: Path, file_names: tuple[str, ...], errors: list[OSError]
+) -> None:
     try:
-        entries = list(state_dir().iterdir())
-    except OSError:
-        entries = []
+        entries = list(directory.iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        errors.append(error)
+        return
     for entry in entries:
-        if not entry.name.startswith(".librelink-up-"):
+        if not any(_is_plugin_temp_name(entry.name, name) for name in file_names):
             continue
         try:
-            if not entry.is_dir():
-                entry.unlink()
+            mode = entry.lstat().st_mode
+            if not stat.S_ISREG(mode):
+                continue
+            entry.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            errors.append(error)
+
+
+def _account_state_paths() -> tuple[Path, ...]:
+    return (auth_path(), cookie_path(), cache_path(), alert_path(), meta_path())
+
+
+def _backup_account_state() -> dict[Path, str]:
+    backup: dict[Path, str] = {}
+    for path in _account_state_paths():
+        try:
+            backup[path] = read_bounded_text(path, 256 * 1024)
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+    return backup
+
+
+def _restore_account_state(backup: dict[Path, str]) -> None:
+    for path, text in backup.items():
+        try:
+            atomic_write(path, text)
         except OSError:
             pass
+
+
+def clear_account_state() -> None:
+    """Remove account-bound files and only our own atomic-write temp files."""
+    paths = _account_state_paths()
+    errors: list[OSError] = []
+    for path in paths:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            errors.append(error)
+    _cleanup_temp_entries(
+        state_dir(),
+        tuple(path.name for path in paths),
+        errors,
+    )
+    credentials = credentials_path()
+    _cleanup_temp_entries(
+        credentials.parent,
+        (credentials.name,),
+        errors,
+    )
+    if errors:
+        raise OSError("account state cleanup failed")
 
 
 def save_credentials_from_payload(payload) -> dict:
@@ -985,13 +1404,23 @@ def save_credentials_from_payload(payload) -> dict:
         "password": password,
         "region": region,
         "version": version,
+        "sessionId": new_session_id(),
     }
     if patient_id:
         config["patientId"] = patient_id
-    atomic_write(
-        credentials_path(), json.dumps(config, indent=2, ensure_ascii=False) + "\n"
-    )
-    clear_account_state()
+    # Clear old account data before publishing new credentials, under the
+    # caller's account lock. If either step fails, restore the old account
+    # files so a failed save does not silently destroy the previous account.
+    backup = _backup_account_state()
+    try:
+        clear_account_state()
+        atomic_write(
+            credentials_path(),
+            json.dumps(config, indent=2, ensure_ascii=False) + "\n",
+        )
+    except BaseException:
+        _restore_account_state(backup)
+        raise
     return {"ok": True}
 
 
@@ -1055,8 +1484,19 @@ def cmd_logout() -> int:
     """Forget the saved account and every cached piece of account data."""
     try:
         with fetch_lock():
-            remove_quietly(credentials_path())
-            clear_account_state()
+            errors: list[OSError] = []
+            try:
+                credentials_path().unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                errors.append(error)
+            try:
+                clear_account_state()
+            except OSError as error:
+                errors.append(error)
+            if errors:
+                raise ApiError("unexpected")
         emit({"ok": True})
     except ApiError as error:
         emit({"ok": False, "errorCode": error.code})
@@ -1172,15 +1612,26 @@ def cmd_configure(args) -> int:
         "password": password,
         "region": region.upper() if region.upper() in REGION_HOSTS else region.lower(),
         "version": version,
+        "sessionId": new_session_id(),
     }
     if patient_id:
         config["patientId"] = patient_id
     try:
         with fetch_lock():
-            atomic_write(path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
-            clear_account_state()
+            backup = _backup_account_state()
+            try:
+                clear_account_state()
+                atomic_write(
+                    path, json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+                )
+            except BaseException:
+                _restore_account_state(backup)
+                raise
     except ApiError:
         print("Another refresh is still running. Try again.", file=sys.stderr)
+        return 1
+    except OSError:
+        print("Could not save credentials.", file=sys.stderr)
         return 1
     print(f"Saved LibreLink Up credentials to {path} (mode 0600).")
     print("Cached auth and readings were cleared; the next fetch logs in again.")

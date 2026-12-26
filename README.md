@@ -142,11 +142,13 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
 - Out-of-range readings trigger `notify-send` with a warning sound through
   `/usr/bin/canberra-gtk-play --id=dialog-warning`.
 - Notifications are sent once per new reading timestamp and only for readings
-  no older than 30 minutes.
+  no older than 30 minutes. Older readings and future timestamps (more than
+  10 minutes ahead) are ignored, a backwards clock jump does not reopen the
+  cooldown, and switching patient resets the previous patient's cooldown.
 - Cooldown between notifications: **5, 10 or 15 minutes** (default 5),
   chosen with the separate buttons in the panel. The cooldown state is saved
-  in `~/.local/state/omarchy/librelink-up-alerts.json`, so a shell restart
-  does not reset it.
+  in `~/.local/state/omarchy/librelink-up-alerts.json` before notifying, so a
+  shell restart does not reset it.
 - Only the primary screen's bar instance sends notifications and plays sounds.
 - **Alerts: on/off** toggle in the panel. Turning alerts off silences both
   notifications and sound.
@@ -159,31 +161,69 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
 - Data goes directly from your machine to LibreLink Up; there is no telemetry,
   analytics or third-party server.
 - Allowed HTTPS hosts are exactly the regional hosts in the table above.
-  Redirects to other hosts or plain HTTP are refused. Each request has a 15-second socket timeout, a whole refresh has a
-  30-second end-to-end deadline that also interrupts blocking DNS, connect or
-  response-header waits (the panel adds a 35-second watchdog that terminates a
-  stuck helper), and responses are limited to 2 MB; graph data is limited to
-  the last 24 hours and at most 400 points. The account lock is held only for
-  short local state writes, never while waiting on the network, and its wait is
-  bounded (5 seconds for sign-in changes, logout and `configure`), so a stalled
-  refresh cannot block them; the panel also cancels an in-flight refresh before
-  saving new credentials or signing out. A refresh started with old credentials
-  discards its result instead of writing the cache if the account changed.
+  Redirects to other hosts or plain HTTP are refused. Each request has a
+  15-second socket timeout, a whole refresh has a 30-second end-to-end
+  deadline that also interrupts blocking DNS, connect or response-header
+  waits, and responses are limited to 2 MB; graph data is limited to the last
+  24 hours and at most 400 points. The panel adds a 35-second fetch watchdog
+  (SIGTERM, then SIGKILL 3 seconds later) plus independent watchdogs for
+  saving, sign-out and account-info helpers, so a stuck process cannot freeze
+  `loading`, `saving` or `loggingOut`. These are process-lifecycle safety
+  nets; filesystem `fsync` and an uninterruptible kernel I/O wait cannot be
+  given hard real-time guarantees by the OS.
+- The account state lock is held only for short local reads/writes, never
+  while waiting on the network, and its wait is bounded by both 5 seconds
+  (sign-in changes, logout, `configure`) and the fetch deadline. Clocked
+  lock sleeps are capped by the remaining budget, a lock acquired after the
+  deadline is released without entering the critical section, and lock
+  creation/locking errors fail closed instead of writing unlocked. Logins
+  are serialized through a separate short-lived login lock so parallel
+  refreshes reuse one fresh token instead of logging in repeatedly; logout
+  and credential changes never wait on that login lock.
+- Every saved credential set gets a persistent random session ID. Fetches
+  capture the credentials and session ID under the lock, bind the auth cache
+  and cookies to that session, and re-check them before API calls and before
+  committing. Logout followed by signing in with identical credentials (ABA),
+  password/region/patient changes, and stale 401/403 responses from an older
+  fetch can therefore never restore cleared data, delete a newer token or
+  overwrite the current account's cache.
+- Cache commits are ordered per patient by reading timestamp and then by a
+  start ordinal allocated under the lock: a fetch that started earlier but
+  finished later can never roll back a newer reading, a newer fetch may apply
+  a server correction for the same timestamp, and a changed patient is also
+  ordered by the same ordinal. A stale fetch returns the newer authoritative
+  snapshot instead of printing its own older one. Errors and cache writes are
+  skipped once the fetch deadline has expired, and error cache publication
+  never replaces a good reading.
+- Logout removes the credentials and every account state file, and reports an
+  error instead of claiming success if any removal fails (for example a
+  permission error). Atomic writes use mode `0600`, `fsync` and rename, clean
+  their own temp files on failure, and logout/credential changes/temporary
+  cleanup only touch the plugin's known file names and `.tmp…` prefixes, not
+  unrelated files with similar names. Corrupt or partial files are validated
+  and ignored safely.
 - Auto-refresh is every 5 minutes by default (options: off, 1, 5, 10, 15),
   leader (primary screen) only. Change it with the auto-refresh button in the
   panel or the `refreshMinutes` setting; `0` disables periodic refresh. Data
   is still fetched once at shell startup and on manual refresh.
 - Files:
   - `~/.config/omarchy/librelink-up.json` (mode `0600`) — email, password,
-    region, optional patient ID, API version (`lluVersion`).
+    region, optional patient ID, API version (`lluVersion`) and a random
+    session ID (legacy files are migrated once automatically).
   - `~/.local/state/omarchy/librelink-up-auth.json` (mode `0600`) — cached
-    auth token and expiry, keyed by a hash of the account email.
+    auth token, expiry, issue time and session binding, keyed by a hash of the
+    account email.
   - `~/.local/state/omarchy/librelink-up-cookies.txt` (mode `0600`) — session
     cookies.
   - `~/.local/state/omarchy/librelink-up-cache.json` (mode `0600`) —
-    normalized readings and graph only; no password, token or email.
+    normalized readings and graph only (plus opaque ordering metadata); no
+    password, token or email.
+  - `~/.local/state/omarchy/librelink-up-meta.json` (mode `0600`) — per-session
+    fetch ordering counter; removed on logout/credential change.
   - `~/.local/state/omarchy/librelink-up-alerts.json` — last alert time,
-    last alerted reading timestamp and status.
+    last alerted reading timestamp, status and patient binding.
+  - `~/.local/state/omarchy/librelink-up.lock` and
+    `librelink-up-login.lock` — flock files (persistent, contain no data).
 - The helper never prints the password or token to stdout/stderr.
 
 ## Panel and settings
@@ -233,7 +273,7 @@ If you also want to delete local account data and settings:
 
 ```bash
 rm -f ~/.config/omarchy/librelink-up.json
-rm -f ~/.local/state/omarchy/librelink-up-{auth.json,cookies.txt,cache.json,alerts.json}
+rm -f ~/.local/state/omarchy/librelink-up-{auth.json,cookies.txt,cache.json,alerts.json,meta.json}
 ```
 
 Optionally remove the `io.github.lokeeee00.librelink` entry from
@@ -245,8 +285,16 @@ Optionally remove the `io.github.lokeeee00.librelink` entry from
 cd ~/.config/omarchy/plugins/io.github.lokeeee00.librelink
 python3 -m unittest discover -s tests -v
 node --test tests/model.test.mjs
+QT_QPA_PLATFORM=offscreen qmltestrunner -input tests/qml
 omarchy plugin validate .
 ```
+
+The QML harness uses the installed `qmltestrunner` for the pure `Model.js` /
+`Lifecycle.js` logic; `qmllint` (Qt 6 tool from `/usr/lib/qt6/bin`) checks
+`Panel.qml` syntax. Full Quickshell runtime lifecycle cannot be launched from
+a headless unit test without a Wayland session, so process ordering was
+verified against the installed Quickshell 0.3.2 source and covered through
+the pure state-machine tests plus isolated Python subprocess tests.
 
 ## Error codes
 

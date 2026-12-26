@@ -4,6 +4,7 @@ import Quickshell.Io
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "Lifecycle.js" as Lifecycle
 
 // LibreLink Up bar widget: current glucose, trend and a history graph.
 // Network access happens in bin/librelink_up.py; credentials live in
@@ -71,6 +72,8 @@ Panel {
   property int lastNotifyExit: -1
   property int lastSoundExit: -1
   property bool pendingRefresh: false
+  property bool refreshScheduled: false
+  property int accountInfoSeq: 0
 
   // In-panel login form. The password only lives here while the user types it
   // and is sent to the helper over stdin, never through process arguments.
@@ -234,9 +237,7 @@ Panel {
   }
 
   // ---- Fetching, alerts and cache sync ------------------------------------
-  function applyCacheText(raw) {
-    if (root.pendingRefresh || root.loggingOut) return
-    var parsed = Model.parseResult(raw)
+  function applySnapshotResult(parsed) {
     if (parsed.ok) {
       root.snapshot = parsed
       root.errorCode = ""
@@ -253,48 +254,98 @@ Panel {
     root.hasFetched = true
   }
 
+  function applyCacheText(raw) {
+    if (root.pendingRefresh || root.loggingOut || root.saving) return
+    root.applySnapshotResult(Model.parseResult(raw))
+  }
+
+  function applyAlertStateText(raw) {
+    if (root.loggingOut || root.saving) return
+    var loaded = Model.parseAlertState(String(raw || ""))
+    var current = root.alertState || Model.parseAlertState("")
+    // Never let an older async file read roll back a cooldown we just claimed.
+    if (Lifecycle.alertStateIsNewer(current, loaded)) loaded = current
+    root.alertState = loaded
+    root.alertStateLoaded = true
+    if (root.snapshot) root.maybeNotify(root.snapshot)
+  }
+
+  function schedulePendingRefresh() {
+    if (root.refreshScheduled) return
+    root.refreshScheduled = true
+    Qt.callLater(root.drainPendingRefresh)
+  }
+
+  function drainPendingRefresh() {
+    root.refreshScheduled = false
+    var action = Lifecycle.pendingRefreshAction({
+      loggingOut: root.loggingOut,
+      logoutRunning: logoutProcess.running,
+      saving: root.saving,
+      saveRunning: saveProcess.running,
+      pendingRefresh: root.pendingRefresh,
+      running: fetchProcess.running
+    })
+    if (action === "clear") {
+      root.pendingRefresh = false
+      return
+    }
+    if (action !== "start") return
+    root.pendingRefresh = false
+    root.startFetch()
+  }
+
+  function terminateProcess(proc, timer) {
+    if (!proc.running) {
+      timer.stop()
+      return
+    }
+    var pid = proc.processId
+    if (Lifecycle.validPid(pid)) proc.signal(15)
+    else proc.terminateRequested = true
+    timer.restart()
+  }
+
+  function forceKillProcess(proc, timer) {
+    timer.stop()
+    if (!proc.running) return
+    var pid = proc.processId
+    if (Lifecycle.validPid(pid)) proc.signal(9)
+  }
+
   function finishFetch(raw) {
+    var epoch = fetchProcess.epoch
+    fetchProcess.epoch = -1
+    fetchProcess.terminateRequested = false
     root.stopFetchWatchdogs()
     root.loading = false
     root.now = Date.now()
     // A fetch from before logout or from another account epoch must never
     // repopulate the panel.
-    if (root.loggingOut) return
-    // A fetch that was in flight before credentials were saved belongs to the
-    // previous account; discard it and fetch again with the new credentials.
-    if (root.pendingRefresh) {
-      root.pendingRefresh = false
-      if (fetchProcess.running) fetchProcess.restartAfterExit = true
-      else root.refresh()
+    var disposition = Lifecycle.fetchResultDisposition({
+      loggingOut: root.loggingOut,
+      pendingRefresh: root.pendingRefresh,
+      epoch: epoch,
+      accountEpoch: root.accountEpoch
+    })
+    if (disposition === "restart") {
+      root.schedulePendingRefresh()
       return
     }
-    if (fetchProcess.epoch !== root.accountEpoch) return
-    var parsed = Model.parseResult(String(raw || "").trim())
-    if (parsed.ok) {
-      root.snapshot = parsed
-      root.errorCode = ""
-      root.maybeNotify(parsed)
-    } else {
-      if (parsed.errorCode === "missing_credentials") {
-        root.snapshot = null
-        if (!root.formOpen && !root.pendingRefresh && !root.saving) root.enterSetup()
-      }
-      root.errorCode = parsed.errorCode
-    }
-    root.hasFetched = true
+    if (disposition !== "apply") return
+    root.applySnapshotResult(Model.parseResult(String(raw || "").trim()))
   }
 
   function finishFetchStartFailed() {
-    root.stopFetchWatchdogs()
     fetchProcess.epoch = -1
+    fetchProcess.terminateRequested = false
+    root.stopFetchWatchdogs()
     root.loading = false
     root.now = Date.now()
     root.hasFetched = true
     if (root.loggingOut) return
     if (root.pendingRefresh) {
-      root.pendingRefresh = false
-      if (fetchProcess.running) fetchProcess.restartAfterExit = true
-      else root.refresh()
+      root.schedulePendingRefresh()
       return
     }
     root.lastAttemptAt = 0
@@ -310,15 +361,22 @@ Panel {
   }
 
   function maybeNotify(snap) {
-    if (!root.isLeader || root.saving || root.pendingRefresh || root.loggingOut || !root.alertStateLoaded || !snap || !snap.ok) return
+    if (!Lifecycle.canNotify({
+      isLeader: root.isLeader,
+      saving: root.saving,
+      pendingRefresh: root.pendingRefresh,
+      loggingOut: root.loggingOut,
+      alertStateLoaded: root.alertStateLoaded,
+      hasSnapshot: !!(snap && snap.ok)
+    })) return
     var result = Model.evaluateAlert(snap, root.alertState, Date.now(), root.config)
     if (!result.notify) return
-    root.alertState = result.state
-    alertStateFile.setText(JSON.stringify(result.state))
     var notification = Model.buildAlertNotification(snap, root.config.unit, num, function(key) {
       return strings.t(key)
     })
     if (!notification) return
+    root.alertState = result.state
+    alertStateFile.setText(JSON.stringify(result.state))
     root.lastNotifyExit = -1
     notifyProcess.command = [
       "/usr/bin/notify-send",
@@ -338,6 +396,21 @@ Panel {
     return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, limit)
   }
 
+  function startAccountInfo() {
+    if (!root.formOpen) return
+    if (accountInfoProcess.running) {
+      accountInfoProcess.restartRequested = true
+      return
+    }
+    accountInfoProcess.restartRequested = false
+    accountInfoProcess.started = false
+    accountInfoProcess.terminateRequested = false
+    accountInfoProcess.runToken = root.accountInfoSeq
+    accountInfoProcess.running = true
+    accountInfoKillTimer.stop()
+    accountInfoWatchdog.restart()
+  }
+
   function openForm() {
     if (root.formOpen) return
     root.formOpen = true
@@ -350,7 +423,8 @@ Panel {
     root.formRegionEdited = false
     root.formPatientEdited = false
     if (regionDropdown) regionDropdown.value = "EU"
-    accountInfoProcess.running = true
+    root.accountInfoSeq += 1
+    root.startAccountInfo()
     Qt.callLater(function() {
       if (root.formOpen && emailField) emailField.forceActiveFocus()
     })
@@ -386,14 +460,50 @@ Panel {
     }
   }
 
+  function finishAccountInfo(raw, token) {
+    accountInfoWatchdog.stop()
+    accountInfoKillTimer.stop()
+    if (token === root.accountInfoSeq && root.formOpen) root.applyAccountInfo(raw)
+    if (accountInfoProcess.restartRequested) {
+      accountInfoProcess.restartRequested = false
+      Qt.callLater(root.startAccountInfo)
+    }
+  }
+
+  function finishAccountInfoFailed() {
+    accountInfoWatchdog.stop()
+    accountInfoKillTimer.stop()
+    accountInfoProcess.terminateRequested = false
+    if (accountInfoProcess.restartRequested) {
+      accountInfoProcess.restartRequested = false
+      Qt.callLater(root.startAccountInfo)
+    }
+  }
+
+  function onAccountInfoWatchdog() {
+    accountInfoWatchdog.stop()
+    if (accountInfoProcess.running) {
+      accountInfoProcess.runToken = -1
+      root.terminateProcess(accountInfoProcess, accountInfoKillTimer)
+    }
+  }
+
   function cancelForm() {
     root.formOpen = false
     root.saveErrorCode = ""
     root.formPassword = ""
+    root.accountInfoSeq += 1
   }
 
   function submitCredentials() {
-    if (root.saving) return
+    if (root.loggingOut || logoutProcess.running) return
+    if (root.saving || saveProcess.running) {
+      if (saveProcess.running && !root.saving) {
+        root.saveErrorCode = "busy"
+        Qt.callLater(function() { if (passwordField) passwordField.forceActiveFocus() })
+      }
+      return
+    }
     var email = String(root.formEmail || "").trim()
     var password = String(root.formPassword || "")
     var patientId = String(root.formPatientId || "").trim()
@@ -429,18 +539,34 @@ Panel {
     // or write the old account's cache while the new credentials are saved.
     root.cancelFetch()
     saveProcess.started = false
+    saveProcess.terminateRequested = false
     saveProcess.running = true
+    saveKillTimer.stop()
+    saveWatchdog.restart()
   }
 
   function finishSaveStartFailed() {
-    if (!root.saving) return
-    root.saving = false
+    saveWatchdog.stop()
+    saveKillTimer.stop()
     saveProcess.payload = ""
+    if (!root.saving) {
+      if (root.pendingRefresh) root.schedulePendingRefresh()
+      return
+    }
+    root.saving = false
     root.saveErrorCode = "unexpected"
+    if (root.pendingRefresh) root.schedulePendingRefresh()
     Qt.callLater(function() { if (passwordField) passwordField.forceActiveFocus() })
   }
 
   function finishSave(raw) {
+    saveWatchdog.stop()
+    saveKillTimer.stop()
+    saveProcess.payload = ""
+    if (!root.saving) {
+      if (root.pendingRefresh) root.schedulePendingRefresh()
+      return
+    }
     root.saving = false
     var result = null
     try { result = JSON.parse(String(raw || "").trim()) } catch (e) { result = null }
@@ -454,11 +580,12 @@ Panel {
       root.snapshot = null
       root.hasFetched = false
       root.accountEpoch += 1
+      root.pendingRefresh = true
       root.alertState = Model.parseAlertState("")
       root.alertStateLoaded = true
       root.lastNotifyExit = -1
-      if (fetchProcess.running) root.pendingRefresh = true
-      else root.refresh()
+      alertStateFile.reload()
+      root.schedulePendingRefresh()
       return
     }
     var code = result && typeof result.errorCode === "string" ? result.errorCode : "unexpected"
@@ -466,12 +593,24 @@ Panel {
       "invalid_patient_id", "invalid_input", "save_failed", "busy"]
     if (allowed.indexOf(code) === -1) code = "unexpected"
     root.saveErrorCode = code
+    if (root.pendingRefresh) root.schedulePendingRefresh()
+    Qt.callLater(function() { if (passwordField) passwordField.forceActiveFocus() })
+  }
+
+  function onSaveWatchdog() {
+    saveWatchdog.stop()
+    if (!root.saving) return
+    root.saving = false
+    saveProcess.payload = ""
+    root.saveErrorCode = "unexpected"
+    if (saveProcess.running) root.terminateProcess(saveProcess, saveKillTimer)
+    if (root.pendingRefresh) root.schedulePendingRefresh()
     Qt.callLater(function() { if (passwordField) passwordField.forceActiveFocus() })
   }
 
   // ---- Account sign-out ----------------------------------------------------
   function logout() {
-    if (root.loggingOut || root.saving) return
+    if (root.loggingOut || root.saving || logoutProcess.running) return
     root.accountEpoch += 1
     root.loggingOut = true
     root.pendingRefresh = false
@@ -479,19 +618,19 @@ Panel {
     root.formOpen = false
     root.saveErrorCode = ""
     root.formPassword = ""
-    root.snapshot = null
-    root.errorCode = "missing_credentials"
-    root.hasFetched = true
-    root.alertState = Model.parseAlertState("")
-    root.alertStateLoaded = true
-    root.lastNotifyExit = -1
     root.now = Date.now()
     root.cancelFetch()
     logoutProcess.started = false
+    logoutProcess.terminateRequested = false
     logoutProcess.running = true
+    logoutKillTimer.stop()
+    logoutWatchdog.restart()
   }
 
   function finishLogout(raw) {
+    logoutWatchdog.stop()
+    logoutKillTimer.stop()
+    if (!root.loggingOut) return
     root.loggingOut = false
     var parsed = null
     try { parsed = JSON.parse(String(raw || "").trim()) } catch (e) { parsed = null }
@@ -508,19 +647,36 @@ Panel {
       root.alertState = Model.parseAlertState("")
       root.alertStateLoaded = true
       root.lastNotifyExit = -1
+      alertStateFile.reload()
       root.enterSetup()
       return
     }
     root.errorCode = parsed && typeof parsed.errorCode === "string" ? Model.normalizeErrorCode(parsed.errorCode) : "unexpected"
     root.hasFetched = true
+    if (root.snapshot === null) cacheFile.reload()
+    if (root.pendingRefresh) root.schedulePendingRefresh()
   }
 
   function finishLogoutStartFailed() {
+    logoutWatchdog.stop()
+    logoutKillTimer.stop()
     if (!root.loggingOut) return
     root.loggingOut = false
     root.errorCode = "unexpected"
     root.hasFetched = true
     root.now = Date.now()
+    if (root.snapshot === null) cacheFile.reload()
+  }
+
+  function onLogoutWatchdog() {
+    logoutWatchdog.stop()
+    if (!root.loggingOut) return
+    root.loggingOut = false
+    root.errorCode = "unexpected"
+    root.hasFetched = true
+    root.now = Date.now()
+    if (logoutProcess.running) root.terminateProcess(logoutProcess, logoutKillTimer)
+    if (root.snapshot === null) cacheFile.reload()
   }
 
   // The helper bounds a whole refresh with its own deadline; these timers are
@@ -533,42 +689,73 @@ Panel {
 
   function cancelFetch() {
     fetchWatchdog.stop()
-    if (!fetchProcess.running) return
     fetchProcess.epoch = -1
-    fetchProcess.signal(15)
-    fetchKillTimer.restart()
+    root.loading = false
+    if (!fetchProcess.running) {
+      fetchKillTimer.stop()
+      return
+    }
+    root.terminateProcess(fetchProcess, fetchKillTimer)
   }
 
   function onFetchWatchdog() {
+    fetchWatchdog.stop()
     if (fetchProcess.running) {
       fetchProcess.epoch = -1
-      fetchProcess.signal(15)
-      fetchKillTimer.restart()
+      root.terminateProcess(fetchProcess, fetchKillTimer)
     }
     root.loading = false
     root.now = Date.now()
     root.hasFetched = true
     if (root.loggingOut) return
     if (root.pendingRefresh) {
-      root.pendingRefresh = false
-      if (fetchProcess.running) fetchProcess.restartAfterExit = true
-      else root.refresh()
+      root.schedulePendingRefresh()
       return
     }
     root.lastAttemptAt = 0
     root.errorCode = "network"
   }
 
-  function refresh() {
-    if (fetchProcess.running || root.loggingOut) return
+  function startFetch() {
+    if (root.loggingOut || logoutProcess.running) {
+      root.pendingRefresh = false
+      return
+    }
+    if (root.saving || saveProcess.running) {
+      root.pendingRefresh = true
+      return
+    }
+    if (fetchProcess.running) {
+      root.pendingRefresh = true
+      return
+    }
     root.lastAttemptAt = Date.now()
     root.loading = true
     fetchProcess.epoch = root.accountEpoch
     fetchProcess.started = false
-    fetchProcess.restartAfterExit = false
+    fetchProcess.terminateRequested = false
     fetchProcess.running = true
     fetchKillTimer.stop()
     fetchWatchdog.restart()
+  }
+
+  function refresh() {
+    var decision = Lifecycle.refreshDecision({
+      loggingOut: root.loggingOut,
+      logoutRunning: logoutProcess.running,
+      saving: root.saving,
+      saveRunning: saveProcess.running,
+      running: fetchProcess.running,
+      epoch: fetchProcess.epoch,
+      accountEpoch: root.accountEpoch
+    })
+    if (decision === "queue") {
+      root.pendingRefresh = true
+      root.schedulePendingRefresh()
+      return
+    }
+    if (decision !== "start") return
+    root.startFetch()
   }
 
   FileView {
@@ -601,13 +788,12 @@ Panel {
     path: root.alertStatePath
     watchChanges: true
     atomicWrites: true
+    blockWrites: true
     printErrors: false
     onFileChanged: reload()
     onLoaded: {
       alertStateFile.hadFile = true
-      root.alertState = Model.parseAlertState(String(text() || ""))
-      root.alertStateLoaded = true
-      if (root.snapshot) root.maybeNotify(root.snapshot)
+      root.applyAlertStateText(String(text() || ""))
     }
     onLoadFailed: {
       root.alertState = Model.parseAlertState("")
@@ -621,8 +807,18 @@ Panel {
   Process {
     id: logoutProcess
     property bool started: false
+    property bool terminateRequested: false
     command: ["python3", root.pluginDir + "/bin/librelink_up.py", "logout"]
-    onStarted: logoutProcess.started = true
+    onStarted: {
+      logoutProcess.started = true
+      if (logoutProcess.terminateRequested) {
+        logoutProcess.terminateRequested = false
+        if (logoutProcess.processId && logoutProcess.processId > 0) {
+          logoutProcess.signal(15)
+          logoutKillTimer.restart()
+        }
+      }
+    }
     onRunningChanged: {
       if (!running && !logoutProcess.started) root.finishLogoutStartFailed()
     }
@@ -636,19 +832,21 @@ Panel {
     id: fetchProcess
     property int epoch: -1
     property bool started: false
-    property bool restartAfterExit: false
+    property bool terminateRequested: false
     command: ["python3", root.pluginDir + "/bin/librelink_up.py", "fetch", "--version", root.config.lluVersion]
-    onStarted: fetchProcess.started = true
+    onStarted: {
+      fetchProcess.started = true
+      if (fetchProcess.terminateRequested) {
+        fetchProcess.terminateRequested = false
+        if (fetchProcess.processId && fetchProcess.processId > 0) {
+          fetchProcess.signal(15)
+          fetchKillTimer.restart()
+        }
+      }
+    }
     onRunningChanged: {
       if (running) return
-      if (!fetchProcess.started) {
-        root.finishFetchStartFailed()
-        return
-      }
-      if (fetchProcess.restartAfterExit) {
-        fetchProcess.restartAfterExit = false
-        Qt.callLater(root.refresh)
-      }
+      if (!fetchProcess.started) root.finishFetchStartFailed()
     }
     stdout: StdioCollector {
       waitForEnd: true
@@ -659,11 +857,21 @@ Panel {
   Process {
     id: saveProcess
     property bool started: false
+    property bool terminateRequested: false
     property string payload: ""
     command: ["python3", root.pluginDir + "/bin/librelink_up.py", "save-credentials"]
     stdinEnabled: true
     onStarted: {
       saveProcess.started = true
+      if (saveProcess.terminateRequested) {
+        saveProcess.terminateRequested = false
+        if (saveProcess.processId && saveProcess.processId > 0) {
+          saveProcess.signal(15)
+          saveKillTimer.restart()
+        }
+        return
+      }
+      if (!root.saving) return
       write(saveProcess.payload + "\n")
       saveProcess.payload = ""
       root.formPassword = ""
@@ -679,10 +887,27 @@ Panel {
 
   Process {
     id: accountInfoProcess
+    property bool started: false
+    property bool terminateRequested: false
+    property bool restartRequested: false
+    property int runToken: 0
     command: ["python3", root.pluginDir + "/bin/librelink_up.py", "account-info"]
+    onStarted: {
+      accountInfoProcess.started = true
+      if (accountInfoProcess.terminateRequested) {
+        accountInfoProcess.terminateRequested = false
+        if (accountInfoProcess.processId && accountInfoProcess.processId > 0) {
+          accountInfoProcess.signal(15)
+          accountInfoKillTimer.restart()
+        }
+      }
+    }
+    onRunningChanged: {
+      if (!running && !accountInfoProcess.started) root.finishAccountInfoFailed()
+    }
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.applyAccountInfo(String(text || ""))
+      onStreamFinished: root.finishAccountInfo(String(text || ""), accountInfoProcess.runToken)
     }
   }
 
@@ -709,15 +934,55 @@ Panel {
     id: fetchKillTimer
     interval: 3000
     repeat: false
-    onTriggered: {
-      if (fetchProcess.running) fetchProcess.signal(9)
-    }
+    onTriggered: root.forceKillProcess(fetchProcess, fetchKillTimer)
+  }
+
+  Timer {
+    id: saveWatchdog
+    interval: 15000
+    repeat: false
+    onTriggered: root.onSaveWatchdog()
+  }
+
+  Timer {
+    id: saveKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: root.forceKillProcess(saveProcess, saveKillTimer)
+  }
+
+  Timer {
+    id: logoutWatchdog
+    interval: 15000
+    repeat: false
+    onTriggered: root.onLogoutWatchdog()
+  }
+
+  Timer {
+    id: logoutKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: root.forceKillProcess(logoutProcess, logoutKillTimer)
+  }
+
+  Timer {
+    id: accountInfoWatchdog
+    interval: 5000
+    repeat: false
+    onTriggered: root.onAccountInfoWatchdog()
+  }
+
+  Timer {
+    id: accountInfoKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: root.forceKillProcess(accountInfoProcess, accountInfoKillTimer)
   }
 
   Timer {
     id: autoTimer
     interval: Math.max(1, root.config.refreshMinutes) * 60000
-    running: root.isLeader && root.config.refreshMinutes > 0 && !root.saving && !root.loggingOut
+    running: root.isLeader && root.config.refreshMinutes > 0 && !root.saving && !root.loggingOut && !saveProcess.running && !logoutProcess.running
     repeat: true
     onTriggered: root.refresh()
   }
@@ -739,10 +1004,10 @@ Panel {
     if (root.errorCode === "missing_credentials" && !root.formOpen) root.openForm()
     if (!root.isLeader) {
       cacheFile.reload()
-      if (root.snapshot === null && root.errorCode === "" && !root.loading && !root.saving) root.refresh()
+      if (root.snapshot === null && root.errorCode === "" && !root.loading && !root.saving && !root.loggingOut) root.refresh()
       return
     }
-    if (root.snapshot === null && root.errorCode === "" && !root.loading && !root.saving) {
+    if (root.snapshot === null && root.errorCode === "" && !root.loading && !root.saving && !root.loggingOut) {
       root.refresh()
       return
     }
@@ -841,7 +1106,8 @@ Panel {
         lastNotifyExit: root.lastNotifyExit,
         formOpen: root.formOpen,
         saving: root.saving,
-        loggingOut: root.loggingOut
+        loggingOut: root.loggingOut,
+        pendingRefresh: root.pendingRefresh
       })
     }
   }

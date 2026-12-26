@@ -17,6 +17,7 @@ var ALERT_OPTIONS = [5, 10, 15]
 var ALERT_SOUNDS = ["warning"]
 var ALERT_SOUND_EVENTS = { warning: "dialog-warning" }
 var ALERT_MAX_AGE_SECONDS = 30 * 60
+var ALERT_FUTURE_TOLERANCE_SECONDS = 600
 var MAX_ALERT_STATE_CHARS = 4096
 var ERROR_CODES = [
   "missing_credentials", "bad_credentials", "rate_limited", "network",
@@ -263,7 +264,7 @@ function ageInfo(timestamp, nowMs) {
 // ---- Alerts and notifications ---------------------------------------------
 
 function defaultAlertState() {
-  return { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "" }
+  return { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "", lastPatientId: "" }
 }
 
 
@@ -281,7 +282,9 @@ function parseAlertState(raw) {
     lastAlertAt: finiteIn(raw.lastAlertAt, 0, 1e16) ? Math.round(raw.lastAlertAt) : 0,
     lastAlertedReadingAt: finiteIn(raw.lastAlertedReadingAt, 0, 4102444800)
       ? Math.round(raw.lastAlertedReadingAt) : 0,
-    lastStatus: raw.lastStatus === "low" || raw.lastStatus === "high" ? raw.lastStatus : ""
+    lastStatus: raw.lastStatus === "low" || raw.lastStatus === "high" ? raw.lastStatus : "",
+    lastPatientId: typeof raw.lastPatientId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(raw.lastPatientId)
+      ? raw.lastPatientId : ""
   }
 }
 
@@ -296,6 +299,11 @@ function evaluateAlert(snapshot, state, nowMs, settings) {
   if (!snap || !finiteIn(nowMs, 0, 1e16)) {
     return { notify: false, reason: "invalid", status: "", state: currentState }
   }
+  var patientId = snap.patient.patientId || ""
+  if (currentState.lastPatientId && currentState.lastPatientId !== patientId) {
+    currentState = defaultAlertState()
+    currentState.lastPatientId = patientId
+  }
   var status = glucoseStatus(snap.current.mgdl, snap.targetLowMgdl, snap.targetHighMgdl)
   if (status === "inRange") {
     return { notify: false, reason: "in_range", status: status, state: currentState }
@@ -306,10 +314,19 @@ function evaluateAlert(snapshot, state, nowMs, settings) {
   if (currentState.lastAlertedReadingAt === snap.current.timestamp) {
     return { notify: false, reason: "same_reading", status: status, state: currentState }
   }
-  if (nowMs / 1000 - snap.current.timestamp > ALERT_MAX_AGE_SECONDS) {
+  if (snap.current.timestamp < currentState.lastAlertedReadingAt) {
+    return { notify: false, reason: "older_reading", status: status, state: currentState }
+  }
+  var nowSec = Math.floor(nowMs / 1000)
+  if (snap.current.timestamp > nowSec + ALERT_FUTURE_TOLERANCE_SECONDS) {
+    return { notify: false, reason: "future", status: status, state: currentState }
+  }
+  if (nowSec - snap.current.timestamp > ALERT_MAX_AGE_SECONDS) {
     return { notify: false, reason: "stale", status: status, state: currentState }
   }
-  if (currentState.lastAlertAt > 0 && nowMs >= currentState.lastAlertAt
+  // A backwards clock jump makes nowMs - lastAlertAt negative; treat it as
+  // still inside the cooldown instead of reopening the notification gate.
+  if (currentState.lastAlertAt > 0
       && nowMs - currentState.lastAlertAt < cfg.alertMinutes * 60000) {
     return { notify: false, reason: "cooldown", status: status, state: currentState }
   }
@@ -320,7 +337,8 @@ function evaluateAlert(snapshot, state, nowMs, settings) {
     state: {
       lastAlertAt: Math.round(nowMs),
       lastAlertedReadingAt: snap.current.timestamp,
-      lastStatus: status
+      lastStatus: status,
+      lastPatientId: patientId
     }
   }
 }
