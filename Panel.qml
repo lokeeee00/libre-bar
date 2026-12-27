@@ -773,6 +773,7 @@ Panel {
     onLoadFailed: {
       root.hasFetched = true
       if (!cacheFile.hadFile) return
+      root.cancelFetch()
       // Another panel instance signed out, saved credentials or cleared the
       // cache. Do not guess why the file disappeared: drop the old reading and
       // let a real fetch decide between new data and the sign-in form.
