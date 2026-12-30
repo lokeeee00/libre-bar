@@ -44,7 +44,30 @@ function alertStateIsNewer(current, loaded) {
   if (!loaded) return true
   if (current.lastAlertAt !== loaded.lastAlertAt)
     return current.lastAlertAt > loaded.lastAlertAt
-  return current.lastAlertedReadingAt > loaded.lastAlertedReadingAt
+  if (current.lastAlertedReadingAt !== loaded.lastAlertedReadingAt)
+    return current.lastAlertedReadingAt > loaded.lastAlertedReadingAt
+  if (current.lastStatus !== loaded.lastStatus) return current.lastStatus > loaded.lastStatus
+  if (current.lastPatientId !== loaded.lastPatientId)
+    return current.lastPatientId > loaded.lastPatientId
+  if (current.lastSessionId !== loaded.lastSessionId)
+    return current.lastSessionId > loaded.lastSessionId
+  function eventTime(state) {
+    var value = 0
+    if (state.pending) value = Math.max(value, state.pending.createdAt)
+    if (state.delivery) value = Math.max(value, state.delivery.at)
+    return value
+  }
+  var currentTime = eventTime(current)
+  var loadedTime = eventTime(loaded)
+  if (currentTime !== loadedTime) return currentTime > loadedTime
+  var currentToken = current.pending ? current.pending.token : ""
+  var loadedToken = loaded.pending ? loaded.pending.token : ""
+  if (currentToken !== loadedToken) return currentToken > loadedToken
+  var currentDelivery = current.delivery
+    ? current.delivery.status + ":" + current.delivery.exitCode + ":" + current.delivery.at : ""
+  var loadedDelivery = loaded.delivery
+    ? loaded.delivery.status + ":" + loaded.delivery.exitCode + ":" + loaded.delivery.at : ""
+  return currentDelivery > loadedDelivery
 }
 
 function canNotify(state) {

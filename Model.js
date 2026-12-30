@@ -14,11 +14,21 @@ var DEFAULT_HIGH_MGDL = 180
 var RANGE_OPTIONS = [3, 6, 12, 24]
 var REFRESH_OPTIONS = [0, 1, 5, 10, 15]
 var ALERT_OPTIONS = [5, 10, 15]
+var SENSOR_WARNING_SECONDS = 3 * 24 * 60 * 60
 var ALERT_SOUNDS = ["warning"]
 var ALERT_SOUND_EVENTS = { warning: "dialog-warning" }
+var MGDL_REGIONS = [
+  "US", "DE", "AT", "FR", "JP", "KR", "IL", "TW", "IN", "PR",
+  "BR", "IT", "ES", "PL", "PT", "TR", "ID", "PH", "GR", "TH", "PK",
+  "AR", "CL", "CO", "CR", "DO", "EC", "GT", "HN", "MX",
+  "NI", "PA", "PE", "SV", "UY", "VE"
+]
 var ALERT_MAX_AGE_SECONDS = 30 * 60
 var ALERT_FUTURE_TOLERANCE_SECONDS = 600
 var MAX_ALERT_STATE_CHARS = 4096
+var FRESHNESS_FRESH_SECONDS = 15 * 60
+var FRESHNESS_STALE_SECONDS = 60 * 60
+var GRAPH_GAP_SECONDS = 30 * 60
 var ERROR_CODES = [
   "missing_credentials", "bad_credentials", "rate_limited", "network",
   "auth", "no_connection", "invalid_response", "busy", "unexpected"
@@ -59,11 +69,24 @@ function roundTo(value, decimals) {
 
 // ---- Settings --------------------------------------------------------------
 
-function normalizeSettings(raw) {
+// Default unit follows the shell locale when the user has not explicitly
+// chosen mmol/L or mg/dL. Unknown or region-less locales stay on mmol/L.
+function defaultUnitForLocale(locale) {
+  if (typeof locale !== "string") return "mmol"
+  var tag = locale.trim().toLowerCase()
+  var dot = tag.indexOf(".")
+  if (dot !== -1) tag = tag.slice(0, dot)
+  tag = tag.replace(/_/g, "-")
+  var parts = tag.split("-")
+  var region = parts.length > 1 ? parts[1].toUpperCase() : ""
+  return MGDL_REGIONS.indexOf(region) !== -1 ? "mgdl" : "mmol"
+}
+
+function normalizeSettings(raw, locale) {
   var src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
   var refresh = Math.round(numberOr(src.refreshMinutes, 5))
   if (REFRESH_OPTIONS.indexOf(refresh) === -1) refresh = 5
-  var unit = src.unit === "mgdl" ? "mgdl" : "mmol"
+  var unit = src.unit === "mgdl" || src.unit === "mmol" ? src.unit : defaultUnitForLocale(locale)
   var range = numberOr(src.rangeHours, 12)
   if (RANGE_OPTIONS.indexOf(range) === -1) range = 12
   var alerts = boolOr(src.alerts, true)
@@ -143,6 +166,8 @@ function normalizeSnapshot(obj) {
 
   var patient = obj.patient && typeof obj.patient === "object" ? obj.patient : {}
   var patientId = typeof patient.patientId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(patient.patientId) ? patient.patientId : ""
+  var rawSession = typeof obj.sessionId === "string" ? obj.sessionId : obj._sessionId
+  var sessionId = typeof rawSession === "string" && /^[0-9a-f]{32}$/.test(rawSession) ? rawSession : ""
 
   var graph = []
   if (Array.isArray(obj.graph)) {
@@ -162,9 +187,26 @@ function normalizeSnapshot(obj) {
   }
   if (deduped.length > MAX_GRAPH_POINTS) deduped = deduped.slice(deduped.length - MAX_GRAPH_POINTS)
 
+  var sensor = null
+  if (obj.sensor && typeof obj.sensor === "object" && !Array.isArray(obj.sensor)
+      && finiteIn(obj.sensor.activatedAt, 1577836800, 4102444800)
+      && (typeof obj.sensor.warmupMinutes === "undefined"
+        || finiteIn(obj.sensor.warmupMinutes, 0, 1440))
+      && (typeof obj.sensor.productType === "undefined"
+        || finiteIn(obj.sensor.productType, 0, 100))) {
+    sensor = {
+      activatedAt: Math.round(obj.sensor.activatedAt),
+      warmupMinutes: typeof obj.sensor.warmupMinutes === "undefined"
+        ? 0 : Math.round(obj.sensor.warmupMinutes),
+      productType: typeof obj.sensor.productType === "undefined"
+        ? 0 : Math.round(obj.sensor.productType)
+    }
+  }
+
   return {
     ok: true,
     fetchedAt: fetchedAt,
+    sessionId: sessionId,
     patient: {
       name: sanitizeText(patient.name, MAX_NAME_LENGTH),
       patientId: patientId
@@ -178,7 +220,36 @@ function normalizeSnapshot(obj) {
     },
     targetLowMgdl: low,
     targetHighMgdl: high,
-    graph: deduped
+    graph: deduped,
+    sensor: sensor
+  }
+}
+
+// Estimates the sensor expiry from its activation timestamp and product type.
+// LibreLink Up does not expose the remaining lifetime directly.
+function sensorInfo(snapshot, nowMs) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null
+  var sensor = snapshot.sensor
+  if (!sensor || typeof sensor !== "object" || Array.isArray(sensor)) return null
+  if (!finiteIn(sensor.activatedAt, 1577836800, 4102444800)) return null
+  if (!finiteIn(nowMs, 0, 1e16)) return null
+  var product = finiteIn(sensor.productType, 0, 100) ? Math.round(sensor.productType) : 0
+  var warmupMinutes = finiteIn(sensor.warmupMinutes, 0, 1440) ? Math.round(sensor.warmupMinutes) : 0
+  var days = product === 4 ? 15 : 14
+  var nowSeconds = nowMs / 1000
+  var expiresAt = Math.round(sensor.activatedAt) + days * 86400
+  var warmingUntil = Math.round(sensor.activatedAt) + warmupMinutes * 60
+  var remainingSeconds = Math.max(0, expiresAt - nowSeconds)
+  var warmupRemainingSeconds = Math.max(0, warmingUntil - nowSeconds)
+  var state = remainingSeconds <= 0 ? "expired"
+    : (warmupRemainingSeconds > 0 ? "warming"
+      : (remainingSeconds < SENSOR_WARNING_SECONDS ? "ending" : "ok"))
+  return {
+    state: state,
+    days: days,
+    expiresAt: expiresAt,
+    remainingSeconds: remainingSeconds,
+    warmupRemainingSeconds: warmupRemainingSeconds
   }
 }
 
@@ -261,15 +332,99 @@ function ageInfo(timestamp, nowMs) {
   return { unit: "day", count: Math.floor(seconds / 86400) }
 }
 
+function freshnessInfo(timestamp, nowMs) {
+  if (!finiteIn(timestamp, 0, 4102444800) || !finiteIn(nowMs, 0, 1e16)) return null
+  var seconds = Math.max(0, Math.floor(nowMs / 1000 - timestamp))
+  var state = seconds <= FRESHNESS_FRESH_SECONDS
+    ? "fresh"
+    : (seconds <= FRESHNESS_STALE_SECONDS ? "stale" : "offline")
+  return { state: state, seconds: seconds }
+}
+
 // ---- Alerts and notifications ---------------------------------------------
 
+var ALERT_SESSION_RE = /^[0-9a-f]{32}$/
+var ALERT_PATIENT_RE = /^[A-Za-z0-9-]{1,64}$/
+var ALERT_TOKEN_RE = /^[0-9a-f]{16,128}$/
+
 function defaultAlertState() {
-  return { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "", lastPatientId: "" }
+  return {
+    lastAlertAt: 0,
+    lastAlertedReadingAt: 0,
+    lastStatus: "",
+    lastPatientId: "",
+    lastSessionId: "",
+    pending: null,
+    delivery: null
+  }
 }
 
 
 function alertSoundEvent(sound) {
   return ALERT_SOUND_EVENTS[sound] || ALERT_SOUND_EVENTS.warning
+}
+
+function validAlertCooldown(value, requireComplete) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  if (!finiteIn(value.lastAlertAt, 0, 1e16)) return null
+  if (!finiteIn(value.lastAlertedReadingAt, 0, 4102444800)) return null
+  var status = value.lastStatus === "low" || value.lastStatus === "high" ? value.lastStatus : ""
+  var patientId = typeof value.lastPatientId === "string" && ALERT_PATIENT_RE.test(value.lastPatientId)
+    ? value.lastPatientId : ""
+  var sessionId = typeof value.lastSessionId === "string" && ALERT_SESSION_RE.test(value.lastSessionId)
+    ? value.lastSessionId : ""
+  if (requireComplete && (!status || !patientId || !sessionId || !value.lastAlertAt || !value.lastAlertedReadingAt))
+    return null
+  return {
+    lastAlertAt: Math.round(value.lastAlertAt),
+    lastAlertedReadingAt: Math.round(value.lastAlertedReadingAt),
+    lastStatus: status,
+    lastPatientId: patientId,
+    lastSessionId: sessionId
+  }
+}
+
+function parseAlertPending(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  if (typeof value.token !== "string" || !ALERT_TOKEN_RE.test(value.token)) return null
+  if (!finiteIn(value.createdAt, 0, 1e16) || !finiteIn(value.expiresAt, 0, 1e16)) return null
+  if (Math.round(value.expiresAt) <= Math.round(value.createdAt)) return null
+  if (!finiteIn(value.readingTimestamp, 1, 4102444800)) return null
+  if (value.status !== "low" && value.status !== "high") return null
+  if (typeof value.sessionId !== "string" || !ALERT_SESSION_RE.test(value.sessionId)) return null
+  if (typeof value.patientId !== "string" || !ALERT_PATIENT_RE.test(value.patientId)) return null
+  var next = validAlertCooldown(value.next, true)
+  if (!next) return null
+  return {
+    token: value.token,
+    createdAt: Math.round(value.createdAt),
+    expiresAt: Math.round(value.expiresAt),
+    readingTimestamp: Math.round(value.readingTimestamp),
+    status: value.status,
+    sessionId: value.sessionId,
+    patientId: value.patientId,
+    next: next
+  }
+}
+
+function parseAlertDelivery(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  if (value.status !== "delivered" && value.status !== "failed") return null
+  if (!finiteIn(value.at, 0, 1e16)) return null
+  if (!finiteIn(value.exitCode, -1000, 10000) || !Number.isInteger(value.exitCode)) return null
+  if (!finiteIn(value.readingTimestamp, 1, 4102444800)) return null
+  if (value.alertStatus !== "low" && value.alertStatus !== "high") return null
+  if (typeof value.sessionId !== "string" || !ALERT_SESSION_RE.test(value.sessionId)) return null
+  if (typeof value.patientId !== "string" || !ALERT_PATIENT_RE.test(value.patientId)) return null
+  return {
+    status: value.status,
+    at: Math.round(value.at),
+    exitCode: value.exitCode,
+    sessionId: value.sessionId,
+    patientId: value.patientId,
+    readingTimestamp: Math.round(value.readingTimestamp),
+    alertStatus: value.alertStatus
+  }
 }
 
 function parseAlertState(raw) {
@@ -278,14 +433,10 @@ function parseAlertState(raw) {
     try { raw = JSON.parse(raw) } catch (e) { return defaultAlertState() }
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaultAlertState()
-  return {
-    lastAlertAt: finiteIn(raw.lastAlertAt, 0, 1e16) ? Math.round(raw.lastAlertAt) : 0,
-    lastAlertedReadingAt: finiteIn(raw.lastAlertedReadingAt, 0, 4102444800)
-      ? Math.round(raw.lastAlertedReadingAt) : 0,
-    lastStatus: raw.lastStatus === "low" || raw.lastStatus === "high" ? raw.lastStatus : "",
-    lastPatientId: typeof raw.lastPatientId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(raw.lastPatientId)
-      ? raw.lastPatientId : ""
-  }
+  var state = validAlertCooldown(raw, false) || defaultAlertState()
+  state.pending = parseAlertPending(raw.pending)
+  state.delivery = parseAlertDelivery(raw.delivery)
+  return state
 }
 
 // Decides whether an out-of-range reading deserves a notification. It only
@@ -300,9 +451,12 @@ function evaluateAlert(snapshot, state, nowMs, settings) {
     return { notify: false, reason: "invalid", status: "", state: currentState }
   }
   var patientId = snap.patient.patientId || ""
-  if (currentState.lastPatientId && currentState.lastPatientId !== patientId) {
+  var sessionId = snap.sessionId || ""
+  if ((currentState.lastPatientId && currentState.lastPatientId !== patientId)
+      || (currentState.lastSessionId && currentState.lastSessionId !== sessionId)) {
     currentState = defaultAlertState()
     currentState.lastPatientId = patientId
+    currentState.lastSessionId = sessionId
   }
   var status = glucoseStatus(snap.current.mgdl, snap.targetLowMgdl, snap.targetHighMgdl)
   if (status === "inRange") {
@@ -310,6 +464,15 @@ function evaluateAlert(snapshot, state, nowMs, settings) {
   }
   if (!cfg.alerts) {
     return { notify: false, reason: "disabled", status: status, state: currentState }
+  }
+  if (currentState.pending && nowMs < currentState.pending.expiresAt) {
+    return { notify: false, reason: "pending", status: status, state: currentState }
+  }
+  var delivery = currentState.delivery
+  if (delivery && delivery.status === "failed" && delivery.sessionId === sessionId
+      && delivery.patientId === patientId && delivery.readingTimestamp === snap.current.timestamp
+      && delivery.alertStatus === status) {
+    return { notify: false, reason: "delivery_failed", status: status, state: currentState }
   }
   if (currentState.lastAlertedReadingAt === snap.current.timestamp) {
     return { notify: false, reason: "same_reading", status: status, state: currentState }
@@ -338,7 +501,10 @@ function evaluateAlert(snapshot, state, nowMs, settings) {
       lastAlertAt: Math.round(nowMs),
       lastAlertedReadingAt: snap.current.timestamp,
       lastStatus: status,
-      lastPatientId: patientId
+      lastPatientId: patientId,
+      lastSessionId: sessionId,
+      pending: null,
+      delivery: currentState.delivery
     }
   }
 }
@@ -407,6 +573,8 @@ function buildGraph(snapshot, options) {
     windowEnd: windowEnd,
     plot: { x: left, y: top, w: plotW, h: plotH },
     points: [],
+    segments: [],
+    gaps: [],
     current: null,
     band: null,
     yMin: 0,
@@ -491,8 +659,27 @@ function buildGraph(snapshot, options) {
   var bandTop = Math.max(top, Math.min(top + plotH, yForMgdl(high)))
   var bandBottom = Math.max(top, Math.min(top + plotH, yForMgdl(low)))
 
+  var segments = []
+  var gaps = []
+  var segment = []
+  for (var s = 0; s < points.length; s++) {
+    if (segment.length > 0) {
+      var previous = segment[segment.length - 1]
+      var next = points[s]
+      if (next.t - previous.t > GRAPH_GAP_SECONDS) {
+        segments.push(segment)
+        gaps.push({ fromT: previous.t, toT: next.t, x1: previous.x, x2: next.x })
+        segment = []
+      }
+    }
+    segment.push(points[s])
+  }
+  if (segment.length > 0) segments.push(segment)
+
   result.empty = false
   result.points = points
+  result.segments = segments
+  result.gaps = gaps
   result.current = currentInWindow ? {
     t: current.timestamp,
     mgdl: current.mgdl,

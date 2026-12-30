@@ -77,6 +77,7 @@ DEFAULT_HOST = REGION_HOSTS["EU"]
 PATIENT_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 SESSION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+ALERT_TOKEN_RE = re.compile(r"^[0-9a-f]{16,128}$")
 
 
 def normalize_version(value, fallback: str = API_VERSION) -> str:
@@ -134,6 +135,10 @@ def cache_path() -> Path:
 
 def alert_path() -> Path:
     return state_dir() / "librelink-up-alerts.json"
+
+
+def error_state_path() -> Path:
+    return state_dir() / "librelink-up-error.json"
 
 
 def meta_path() -> Path:
@@ -338,21 +343,31 @@ def read_auth(
         return None
     if not valid_number(expires, 0, 10**12) or expires <= time.time() + 60:
         return None
-    if host not in ALLOWED_HOSTS or stored_hash != expected_email_hash:
+    if (
+        not isinstance(host, str)
+        or host not in ALLOWED_HOSTS
+        or not isinstance(stored_hash, str)
+        or stored_hash != expected_email_hash
+    ):
         return None
     if expected_session_id is not None:
         if stored_session is None:
             if not allow_legacy:
                 return None
-        elif stored_session != expected_session_id:
+        elif (
+            not isinstance(stored_session, str) or stored_session != expected_session_id
+        ):
             return None
-    elif stored_session is not None and (
-        not isinstance(stored_session, str) or not SESSION_ID_RE.match(stored_session)
-    ):
-        return None
+    elif stored_session is not None:
+        if not isinstance(stored_session, str) or not SESSION_ID_RE.match(
+            stored_session
+        ):
+            return None
     obtained_at = data.get("obtainedAt")
-    if not valid_number(obtained_at, 0, 10**20):
+    if obtained_at is None:
         obtained_at = 0
+    elif not valid_number(obtained_at, 0, 10**20):
+        return None
     return {
         "token": token,
         "userId": user_id,
@@ -385,13 +400,35 @@ def write_auth(
     )
 
 
+MAX_COOKIE_FILE_BYTES = 1_000_000
+
+
+def _replace_cookie_jar_from_file(
+    jar: http.cookiejar.MozillaCookieJar, path: Path
+) -> bool:
+    try:
+        if path.stat().st_size > MAX_COOKIE_FILE_BYTES:
+            return False
+        fresh = http.cookiejar.MozillaCookieJar(str(path))
+        fresh.load(ignore_discard=True, ignore_expires=True)
+    except (
+        OSError,
+        http.cookiejar.LoadError,
+        UnicodeDecodeError,
+        ValueError,
+        OverflowError,
+    ):
+        return False
+    jar.clear()
+    for cookie in fresh:
+        jar.set_cookie(cookie)
+    return True
+
+
 def load_cookies(path: Path) -> http.cookiejar.MozillaCookieJar:
     jar = http.cookiejar.MozillaCookieJar(str(path))
     if path.exists():
-        try:
-            jar.load(ignore_discard=True, ignore_expires=True)
-        except (OSError, http.cookiejar.LoadError):
-            pass
+        _replace_cookie_jar_from_file(jar, path)
     return jar
 
 
@@ -429,14 +466,32 @@ def save_cookies(jar: http.cookiejar.MozillaCookieJar, path: Path) -> None:
 # ---- HTTPS client ----------------------------------------------------------
 
 
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in ALLOWED_HOSTS
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    return (parsed.scheme, parsed.hostname, 443 if port is None else port)
+
+
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects that leave the allowlisted LibreLink Up hosts."""
+    """Refuse redirects that change the origin of an allowlisted request."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urllib.parse.urlsplit(newurl)
-        if parsed.scheme != "https" or parsed.hostname not in ALLOWED_HOSTS:
+        origin = _url_origin(req.full_url)
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        target = _url_origin(resolved)
+        if origin is None or target is None or origin != target:
             return None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 def build_opener(jar: http.cookiejar.CookieJar) -> urllib.request.OpenerDirector:
@@ -702,6 +757,25 @@ def parse_glucose_point(raw: dict, now: int) -> dict | None:
     }
 
 
+def parse_sensor(raw, now: int) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    activated = raw.get("a")
+    if not valid_number(activated, 1577836800, now + 600):
+        return None
+    warmup = raw.get("w", 0)
+    if "w" in raw and not valid_number(warmup, 0, 1440):
+        return None
+    product = raw.get("pt", 0)
+    if "pt" in raw and not valid_number(product, 0, 100):
+        return None
+    return {
+        "activatedAt": int(activated),
+        "warmupMinutes": int(warmup),
+        "productType": int(product),
+    }
+
+
 def normalize_target(value, fallback: int) -> int:
     if not valid_number(value, 0, 10_000) or value <= 0:
         return fallback
@@ -787,14 +861,25 @@ _INTERNAL_SNAPSHOT_KEYS = ("_sessionId", "_fetchSeq")
 
 
 def public_snapshot(snapshot: dict) -> dict:
-    return {
+    result = {
         key: value
         for key, value in snapshot.items()
         if key not in _INTERNAL_SNAPSHOT_KEYS
     }
+    session_id = snapshot.get("_sessionId")
+    if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
+        result["sessionId"] = session_id
+    return result
 
 
-def build_snapshot(version_override=None, deadline=None) -> dict:
+def _clear_error_state() -> None:
+    try:
+        error_state_path().unlink()
+    except OSError:
+        pass
+
+
+def build_snapshot(version_override=None, deadline=None, attempt=None) -> dict:
     if deadline is None:
         deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
     require_time_left(deadline)
@@ -817,6 +902,7 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
                 cookies_file.name,
                 cache_file.name,
                 alert_path().name,
+                error_state_path().name,
                 meta_path().name,
             ),
             stale_errors,
@@ -841,9 +927,10 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
         fingerprint = config_fingerprint(config)
         digest = email_hash(config["email"])
         fetch_seq = allocate_fetch_seq(session_id)
-        stored_auth = read_auth(
-            auth_file, digest, session_id, allow_legacy=migrated
-        )
+        if isinstance(attempt, dict):
+            attempt["fetchSeq"] = fetch_seq
+            attempt["sessionId"] = session_id
+        stored_auth = read_auth(auth_file, digest, session_id, allow_legacy=migrated)
         if stored_auth is not None and stored_auth.get("sessionId") != session_id:
             write_auth(auth_file, stored_auth, digest, session_id)
             stored_auth["sessionId"] = session_id
@@ -856,9 +943,7 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
             current, _ = load_config_record()
         except ApiError:
             raise ApiError("missing_credentials")
-        current["version"] = normalize_version(
-            version_override, current["version"]
-        )
+        current["version"] = normalize_version(version_override, current["version"])
         if (
             current.get("sessionId") != session_id
             or config_fingerprint(current) != fingerprint
@@ -875,10 +960,7 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
             return
         if not cookies_file.exists():
             return
-        try:
-            jar.load(str(cookies_file), ignore_discard=True, ignore_expires=True)
-        except (OSError, http.cookiejar.LoadError):
-            pass
+        _replace_cookie_jar_from_file(jar, cookies_file)
 
     def load_current_auth_locked() -> dict | None:
         ensure_same_credentials()
@@ -899,16 +981,13 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
                 reload_cookies_from_disk()
                 return auth
             require_time_left(deadline)
-            fresh = login(
-                opener, config, config["region"], deadline=deadline
-            )
+            fresh = login(opener, config, config["region"], deadline=deadline)
             with fetch_lock(wait_seconds=lock_wait(deadline), deadline=deadline):
                 ensure_same_credentials()
                 require_time_left(deadline)
                 existing = read_auth(auth_file, digest, session_id)
-                if (
-                    existing is not None
-                    and existing.get("obtainedAt", 0) > fresh.get("obtainedAt", 0)
+                if existing is not None and existing.get("obtainedAt", 0) > fresh.get(
+                    "obtainedAt", 0
                 ):
                     auth = existing
                     return auth
@@ -957,9 +1036,7 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
                     failed["host"],
                     "GET",
                     path,
-                    api_headers(
-                        config["version"], failed["token"], failed["userId"]
-                    ),
+                    api_headers(config["version"], failed["token"], failed["userId"]),
                     deadline=deadline,
                 )
             except ApiError as error:
@@ -1000,8 +1077,30 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
         raise ApiError("invalid_response")
 
     graph_connection = graph_data.get("connection")
-    if not isinstance(graph_connection, dict):
+    if graph_connection is None:
         graph_connection = selected
+    elif (
+        not isinstance(graph_connection, dict)
+        or graph_connection.get("patientId") != patient_id
+    ):
+        raise ApiError("invalid_response")
+
+    sensor = None
+    for connection in (graph_connection, selected):
+        sensor = parse_sensor(connection.get("sensor"), now)
+        if sensor is not None:
+            break
+        active_sensors = connection.get("activeSensors")
+        if isinstance(active_sensors, list):
+            for item in active_sensors[:8]:
+                candidate = item.get("sensor") if isinstance(item, dict) else None
+                sensor = parse_sensor(
+                    candidate if isinstance(candidate, dict) else item, now
+                )
+                if sensor is not None:
+                    break
+        if sensor is not None:
+            break
 
     raw_points = graph_data.get("graphData")
     if raw_points is None:
@@ -1015,16 +1114,19 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
         if point is not None:
             points.append(point)
 
-    latest_raw = graph_connection.get("glucoseMeasurement")
-    if not isinstance(latest_raw, dict):
-        latest_raw = selected.get("glucoseMeasurement")
-    current = (
-        parse_glucose_point(latest_raw, now) if isinstance(latest_raw, dict) else None
-    )
-    if current is None and points:
-        current = max(points, key=lambda item: item["t"])
-    if current is None:
+    candidates = []
+    for raw in (
+        graph_connection.get("glucoseMeasurement"),
+        selected.get("glucoseMeasurement"),
+    ):
+        if isinstance(raw, dict):
+            point = parse_glucose_point(raw, now)
+            if point is not None:
+                candidates.append(point)
+    candidates.extend(points)
+    if not candidates:
         raise ApiError("no_connection")
+    current = max(candidates, key=lambda item: item["t"])
 
     # Merge graphData with the latest measurement, bound it to the last 24 h,
     # and keep at most MAX_GRAPH_POINTS points so the UI cache stays small.
@@ -1069,6 +1171,7 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
         "targetLowMgdl": low,
         "targetHighMgdl": high,
         "graph": graph,
+        "sensor": sensor,
         "_sessionId": session_id,
         "_fetchSeq": fetch_seq,
     }
@@ -1113,8 +1216,12 @@ def build_snapshot(version_override=None, deadline=None) -> dict:
                 save_cookies(jar, cookies_file)
             require_time_left(deadline)
             atomic_write(cache_file, serialized)
+            _clear_error_state()
             return snapshot
+        if existing is not None:
+            _clear_error_state()
         return existing
+
 
 # ---- CLI -------------------------------------------------------------------
 
@@ -1212,9 +1319,14 @@ _FINGERPRINT_UNSET = object()
 
 
 def write_error_cache(
-    code: str, expected_fingerprint=_FINGERPRINT_UNSET, deadline=None
+    code: str,
+    expected_fingerprint=_FINGERPRINT_UNSET,
+    deadline=None,
+    attempt_seq=None,
+    attempt_session=None,
+    attempt_started_at=None,
 ) -> None:
-    """Publish an error to other bar instances only when no good cache exists."""
+    """Publish an error to other bar instances only when no newer result exists."""
     if deadline is not None and time.monotonic() >= deadline:
         return
     path = cache_path()
@@ -1230,6 +1342,76 @@ def write_error_cache(
                 return
             existing = _read_cache_snapshot(path)
             if existing is not None and existing.get("ok") is True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
+                has_attempt_seq = valid_number(attempt_seq, 0, 10**15)
+                if not has_attempt_seq and code != "missing_credentials":
+                    return
+                existing_seq = existing.get("_fetchSeq")
+                if (
+                    has_attempt_seq
+                    and valid_number(existing_seq, 0, 10**15)
+                    and int(existing_seq) > int(attempt_seq)
+                ):
+                    return
+                existing_session = existing.get("_sessionId")
+                if (
+                    isinstance(attempt_session, str)
+                    and SESSION_ID_RE.match(attempt_session)
+                    and isinstance(existing_session, str)
+                    and SESSION_ID_RE.match(existing_session)
+                    and existing_session != attempt_session
+                ):
+                    return
+                prior_seq = None
+                prior_at = None
+                try:
+                    prior = json.loads(read_bounded_text(error_state_path(), 65536))
+                    if isinstance(prior, dict) and prior.get("ok") is False:
+                        prior_seq = prior.get("attemptSeq")
+                        prior_at = prior.get("attemptedAt")
+                except (OSError, ValueError, UnicodeDecodeError, TypeError):
+                    pass
+                if (
+                    has_attempt_seq
+                    and valid_number(prior_seq, 0, 10**15)
+                    and int(prior_seq) > int(attempt_seq)
+                ):
+                    return
+                attempted_at = (
+                    int(attempt_started_at)
+                    if valid_number(attempt_started_at, 0, 10**15)
+                    else int(time.time())
+                )
+                if (
+                    not (has_attempt_seq and valid_number(prior_seq, 0, 10**15))
+                    and valid_number(prior_at, 0, 10**15)
+                    and int(prior_at) > attempted_at
+                ):
+                    return
+                fetched_at = existing.get("fetchedAt")
+                if (
+                    not has_attempt_seq
+                    and valid_number(fetched_at, 0, 10**15)
+                    and int(fetched_at) > attempted_at
+                ):
+                    return
+                error_payload = {
+                    "ok": False,
+                    "errorCode": code,
+                    "attemptedAt": attempted_at,
+                }
+                if has_attempt_seq:
+                    error_payload["attemptSeq"] = int(attempt_seq)
+                session_id = existing.get("_sessionId")
+                if not (isinstance(session_id, str) and SESSION_ID_RE.match(session_id)):
+                    session_id = attempt_session
+                if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
+                    error_payload["sessionId"] = session_id
+                atomic_write(
+                    error_state_path(),
+                    json.dumps(error_payload, separators=(",", ":")),
+                )
                 return
             if deadline is not None and time.monotonic() >= deadline:
                 return
@@ -1237,20 +1419,39 @@ def write_error_cache(
                 path,
                 json.dumps({"ok": False, "errorCode": code}, separators=(",", ":")),
             )
+            _clear_error_state()
     except (ApiError, OSError):
         pass
-
 
 def cmd_fetch(version_override=None) -> int:
     deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
     start_fingerprint = current_config_fingerprint()
+    attempt = {"startedAt": int(time.time())}
     try:
-        emit(public_snapshot(build_snapshot(version_override, deadline=deadline)))
+        emit(
+            public_snapshot(
+                build_snapshot(version_override, deadline=deadline, attempt=attempt)
+            )
+        )
     except ApiError as error:
-        write_error_cache(error.code, start_fingerprint, deadline)
+        write_error_cache(
+            error.code,
+            start_fingerprint,
+            deadline,
+            attempt_seq=attempt.get("fetchSeq"),
+            attempt_session=attempt.get("sessionId"),
+            attempt_started_at=attempt.get("startedAt"),
+        )
         emit({"ok": False, "errorCode": error.code})
     except Exception:
-        write_error_cache("unexpected", start_fingerprint, deadline)
+        write_error_cache(
+            "unexpected",
+            start_fingerprint,
+            deadline,
+            attempt_seq=attempt.get("fetchSeq"),
+            attempt_session=attempt.get("sessionId"),
+            attempt_started_at=attempt.get("startedAt"),
+        )
         emit({"ok": False, "errorCode": "unexpected"})
     return 0
 
@@ -1265,7 +1466,7 @@ def _is_plugin_temp_name(name: str, file_name: str) -> bool:
     prefix = "." + file_name + "."
     if not name.startswith(prefix):
         return False
-    suffix = name[len(prefix):]
+    suffix = name[len(prefix) :]
     if suffix.startswith("tmp"):
         return True
     # Legacy tempfile.mkstemp(names) suffix was exactly 8 random chars.
@@ -1296,8 +1497,329 @@ def _cleanup_temp_entries(
             errors.append(error)
 
 
+ALERT_PENDING_LEASE_MS = 60_000
+ALERT_COOLDOWN_KEYS = (
+    "lastAlertAt",
+    "lastAlertedReadingAt",
+    "lastStatus",
+    "lastPatientId",
+    "lastSessionId",
+)
+
+
+def _default_alert_state() -> dict:
+    return {
+        "lastAlertAt": 0,
+        "lastAlertedReadingAt": 0,
+        "lastStatus": "",
+        "lastPatientId": "",
+        "lastSessionId": "",
+        "pending": None,
+        "delivery": None,
+    }
+
+
+def _parse_alert_cooldown(value, complete: bool) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    last_at = value.get("lastAlertAt")
+    reading = value.get("lastAlertedReadingAt")
+    if not valid_number(last_at, 0, 10**15):
+        return None
+    if not valid_number(reading, 0, 10**12):
+        return None
+    status = value.get("lastStatus")
+    patient = value.get("lastPatientId")
+    session = value.get("lastSessionId")
+    if not isinstance(status, str) or status not in ("low", "high"):
+        status = ""
+    if not isinstance(patient, str) or not PATIENT_ID_RE.match(patient):
+        patient = ""
+    if not isinstance(session, str) or not SESSION_ID_RE.match(session):
+        session = ""
+    if complete and (
+        int(last_at) <= 0
+        or int(reading) <= 0
+        or not status
+        or not patient
+        or not session
+    ):
+        return None
+    return {
+        "lastAlertAt": int(last_at),
+        "lastAlertedReadingAt": int(reading),
+        "lastStatus": status,
+        "lastPatientId": patient,
+        "lastSessionId": session,
+    }
+
+
+def _parse_alert_pending(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    token = value.get("token")
+    if not isinstance(token, str) or not ALERT_TOKEN_RE.match(token):
+        return None
+    created = value.get("createdAt")
+    expires = value.get("expiresAt")
+    reading = value.get("readingTimestamp")
+    if (
+        not valid_number(created, 0, 10**15)
+        or not valid_number(expires, 0, 10**15)
+        or int(expires) <= int(created)
+        or not valid_number(reading, 1, 10**12)
+    ):
+        return None
+    status = value.get("status")
+    session = value.get("sessionId")
+    patient = value.get("patientId")
+    if status not in ("low", "high"):
+        return None
+    if not isinstance(session, str) or not SESSION_ID_RE.match(session):
+        return None
+    if not isinstance(patient, str) or not PATIENT_ID_RE.match(patient):
+        return None
+    next_state = _parse_alert_cooldown(value.get("next"), complete=True)
+    if next_state is None:
+        return None
+    return {
+        "token": token,
+        "createdAt": int(created),
+        "expiresAt": int(expires),
+        "readingTimestamp": int(reading),
+        "status": status,
+        "sessionId": session,
+        "patientId": patient,
+        "next": next_state,
+    }
+
+
+def _parse_alert_delivery(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    delivery_status = value.get("status")
+    if delivery_status not in ("delivered", "failed"):
+        return None
+    at = value.get("at")
+    exit_code = value.get("exitCode")
+    reading = value.get("readingTimestamp")
+    if (
+        not valid_number(at, 0, 10**15)
+        or not isinstance(exit_code, int)
+        or isinstance(exit_code, bool)
+        or not -1000 <= exit_code <= 10000
+        or not valid_number(reading, 1, 10**12)
+    ):
+        return None
+    session = value.get("sessionId")
+    patient = value.get("patientId")
+    alert_status = value.get("alertStatus")
+    if alert_status not in ("low", "high"):
+        return None
+    if not isinstance(session, str) or not SESSION_ID_RE.match(session):
+        return None
+    if not isinstance(patient, str) or not PATIENT_ID_RE.match(patient):
+        return None
+    return {
+        "status": delivery_status,
+        "at": int(at),
+        "exitCode": exit_code,
+        "sessionId": session,
+        "patientId": patient,
+        "readingTimestamp": int(reading),
+        "alertStatus": alert_status,
+    }
+
+
+def _read_alert_state(path: Path) -> dict:
+    state = _default_alert_state()
+    try:
+        data = json.loads(read_bounded_text(path, 64 * 1024))
+    except (OSError, ValueError, UnicodeDecodeError, TypeError):
+        return state
+    if not isinstance(data, dict):
+        return state
+    parsed = _parse_alert_cooldown(data, complete=False)
+    if parsed is not None:
+        state.update(parsed)
+    state["pending"] = _parse_alert_pending(data.get("pending"))
+    state["delivery"] = _parse_alert_delivery(data.get("delivery"))
+    return state
+
+
+def _write_alert_state(path: Path, state: dict) -> None:
+    atomic_write(path, json.dumps(state, separators=(",", ":")))
+
+
+def _alert_cooldown(state: dict) -> dict:
+    return {key: state[key] for key in ALERT_COOLDOWN_KEYS}
+
+
+def _validate_alert_reading(payload: dict) -> tuple[str, str, int, str, int]:
+    session = payload.get("sessionId")
+    patient = payload.get("patientId")
+    reading = payload.get("readingTimestamp")
+    status = payload.get("status")
+    now_ms = payload.get("nowMs")
+    if not isinstance(session, str) or not SESSION_ID_RE.match(session):
+        raise ApiError("invalid_input")
+    if not isinstance(patient, str) or not PATIENT_ID_RE.match(patient):
+        raise ApiError("invalid_input")
+    if not valid_number(reading, 1, 10**12):
+        raise ApiError("invalid_input")
+    if status not in ("low", "high"):
+        raise ApiError("invalid_input")
+    if not valid_number(now_ms, 0, 10**15):
+        raise ApiError("invalid_input")
+    return session, patient, int(reading), status, int(now_ms)
+
+
+def claim_alert(payload) -> dict:
+    if not isinstance(payload, dict):
+        raise ApiError("invalid_input")
+    session, patient, reading, status, now_ms = _validate_alert_reading(payload)
+    expected = _parse_alert_cooldown(payload.get("expected"), complete=False)
+    if expected is None:
+        raise ApiError("invalid_input")
+    with fetch_lock():
+        try:
+            config = load_config()
+        except ApiError:
+            config = None
+        path = alert_path()
+        state = _read_alert_state(path)
+        if config is None or config.get("sessionId") != session:
+            return {
+                "ok": True,
+                "claimed": False,
+                "reason": "session_changed",
+                "state": state,
+            }
+        pending = state.get("pending")
+        changed = False
+        if pending is not None and pending["expiresAt"] <= now_ms:
+            state["pending"] = None
+            pending = None
+            changed = True
+        if pending is not None:
+            if changed:
+                _write_alert_state(path, state)
+            return {
+                "ok": True,
+                "claimed": False,
+                "reason": "pending",
+                "state": state,
+            }
+        delivery = state.get("delivery")
+        if (
+            delivery is not None
+            and delivery["status"] == "failed"
+            and delivery["sessionId"] == session
+            and delivery["patientId"] == patient
+            and delivery["readingTimestamp"] == reading
+            and delivery["alertStatus"] == status
+        ):
+            if changed:
+                _write_alert_state(path, state)
+            return {
+                "ok": True,
+                "claimed": False,
+                "reason": "delivery_failed",
+                "state": state,
+            }
+        if any(state[key] != expected[key] for key in ALERT_COOLDOWN_KEYS):
+            if changed:
+                _write_alert_state(path, state)
+            return {
+                "ok": True,
+                "claimed": False,
+                "reason": "conflict",
+                "state": state,
+            }
+        token = secrets.token_hex(16)
+        state["pending"] = {
+            "token": token,
+            "createdAt": now_ms,
+            "expiresAt": now_ms + ALERT_PENDING_LEASE_MS,
+            "readingTimestamp": reading,
+            "status": status,
+            "sessionId": session,
+            "patientId": patient,
+            "next": {
+                "lastAlertAt": now_ms,
+                "lastAlertedReadingAt": reading,
+                "lastStatus": status,
+                "lastPatientId": patient,
+                "lastSessionId": session,
+            },
+        }
+        _write_alert_state(path, state)
+        return {"ok": True, "claimed": True, "token": token, "state": state}
+
+
+def record_alert_result(payload) -> dict:
+    if not isinstance(payload, dict):
+        raise ApiError("invalid_input")
+    token = payload.get("token")
+    success = payload.get("success")
+    exit_code = payload.get("exitCode")
+    now_ms = payload.get("nowMs")
+    cancelled = payload.get("cancelled", False)
+    if (
+        not isinstance(token, str)
+        or not ALERT_TOKEN_RE.match(token)
+        or not isinstance(cancelled, bool)
+        or not valid_number(now_ms, 0, 10**15)
+    ):
+        raise ApiError("invalid_input")
+    if not cancelled and (
+        not isinstance(success, bool)
+        or not isinstance(exit_code, int)
+        or isinstance(exit_code, bool)
+        or not -1000 <= exit_code <= 10000
+    ):
+        raise ApiError("invalid_input")
+    with fetch_lock():
+        path = alert_path()
+        state = _read_alert_state(path)
+        pending = state.get("pending")
+        if pending is None or not secrets.compare_digest(pending["token"], token):
+            return {
+                "ok": True,
+                "applied": False,
+                "reason": "stale_token",
+                "state": state,
+            }
+        if cancelled:
+            state["pending"] = None
+            _write_alert_state(path, state)
+            return {"ok": True, "applied": True, "cancelled": True, "state": state}
+        delivery = {
+            "status": "delivered" if success else "failed",
+            "at": int(now_ms),
+            "exitCode": exit_code,
+            "sessionId": pending["sessionId"],
+            "patientId": pending["patientId"],
+            "readingTimestamp": pending["readingTimestamp"],
+            "alertStatus": pending["status"],
+        }
+        if success:
+            state.update(pending["next"])
+        state["pending"] = None
+        state["delivery"] = delivery
+        _write_alert_state(path, state)
+        return {"ok": True, "applied": True, "state": state}
+
+
 def _account_state_paths() -> tuple[Path, ...]:
-    return (auth_path(), cookie_path(), cache_path(), alert_path(), meta_path())
+    return (
+        auth_path(),
+        cookie_path(),
+        cache_path(),
+        alert_path(),
+        error_state_path(),
+        meta_path(),
+    )
 
 
 def _backup_account_state() -> dict[Path, str]:
@@ -1344,8 +1866,8 @@ def clear_account_state() -> None:
         raise OSError("account state cleanup failed")
 
 
-def save_credentials_from_payload(payload) -> dict:
-    """Validate credentials from stdin and write them without argv exposure."""
+def _prepare_credentials_config(payload) -> dict:
+    """Validate credentials from stdin without touching the saved account."""
     if not isinstance(payload, dict):
         raise ApiError("invalid_input")
     email = payload.get("email")
@@ -1408,20 +1930,68 @@ def save_credentials_from_payload(payload) -> dict:
     }
     if patient_id:
         config["patientId"] = patient_id
-    # Clear old account data before publishing new credentials, under the
-    # caller's account lock. If either step fails, restore the old account
-    # files so a failed save does not silently destroy the previous account.
+    return config
+
+
+def _verify_new_credentials(config: dict, deadline: float | None = None):
+    """Sign in with the new account before replacing any saved state."""
+    jar = http.cookiejar.MozillaCookieJar()
+    opener = build_opener(jar)
+    auth = login(
+        opener,
+        config,
+        resolve_host(config["region"]),
+        deadline=deadline,
+    )
+    return auth, jar
+
+
+def _commit_credentials(
+    config: dict,
+    digest: str,
+    auth: dict,
+    jar: http.cookiejar.CookieJar,
+    expected_fingerprint=_FINGERPRINT_UNSET,
+) -> dict:
+    if (
+        expected_fingerprint is not _FINGERPRINT_UNSET
+        and current_config_fingerprint() != expected_fingerprint
+    ):
+        raise ApiError("conflict")
+    # Clear old account data only after a successful sign-in, under the
+    # caller's account lock. Restore the old files if any step fails.
     backup = _backup_account_state()
     try:
         clear_account_state()
+        save_cookies(jar, cookie_path())
+        write_auth(auth_path(), auth, digest, config["sessionId"])
         atomic_write(
             credentials_path(),
             json.dumps(config, indent=2, ensure_ascii=False) + "\n",
         )
     except BaseException:
+        try:
+            clear_account_state()
+        except OSError:
+            pass
         _restore_account_state(backup)
         raise
     return {"ok": True}
+
+
+def save_credentials_from_payload(payload) -> dict:
+    """Validate, verify and write credentials without argv exposure."""
+    config = _prepare_credentials_config(payload)
+    start_fingerprint = current_config_fingerprint()
+    deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
+    auth, jar = _verify_new_credentials(config, deadline)
+    return _commit_credentials(
+        config,
+        email_hash(config["email"]),
+        auth,
+        jar,
+        expected_fingerprint=start_fingerprint,
+    )
 
 
 def cmd_save_credentials() -> int:
@@ -1432,14 +2002,60 @@ def cmd_save_credentials() -> int:
         if len(raw.rstrip("\r\n")) > MAX_STDIN_BYTES:
             raise ApiError("invalid_input")
         payload = json.loads(raw)
+        # Check the account lock before any network work so a busy helper
+        # still returns immediately, and never hold it during the login.
         with fetch_lock():
-            emit(save_credentials_from_payload(payload))
+            config = _prepare_credentials_config(payload)
+            start_fingerprint = current_config_fingerprint()
+        deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
+        auth, jar = _verify_new_credentials(config, deadline)
+        with fetch_lock():
+            emit(
+                _commit_credentials(
+                    config,
+                    email_hash(config["email"]),
+                    auth,
+                    jar,
+                    expected_fingerprint=start_fingerprint,
+                )
+            )
     except ApiError as error:
         emit({"ok": False, "errorCode": error.code})
     except (ValueError, TypeError):
         emit({"ok": False, "errorCode": "invalid_input"})
     except OSError:
         emit({"ok": False, "errorCode": "save_failed"})
+    except Exception:
+        emit({"ok": False, "errorCode": "unexpected"})
+    return 0
+
+
+def _read_json_line():
+    raw = sys.stdin.readline(MAX_STDIN_BYTES + 1)
+    if len(raw.rstrip("\r\n")) > MAX_STDIN_BYTES:
+        raise ApiError("invalid_input")
+    return json.loads(raw)
+
+
+def cmd_alert_claim() -> int:
+    try:
+        emit(claim_alert(_read_json_line()))
+    except ApiError as error:
+        emit({"ok": False, "errorCode": error.code})
+    except (ValueError, TypeError):
+        emit({"ok": False, "errorCode": "invalid_input"})
+    except Exception:
+        emit({"ok": False, "errorCode": "unexpected"})
+    return 0
+
+
+def cmd_alert_result() -> int:
+    try:
+        emit(record_alert_result(_read_json_line()))
+    except ApiError as error:
+        emit({"ok": False, "errorCode": error.code})
+    except (ValueError, TypeError):
+        emit({"ok": False, "errorCode": "invalid_input"})
     except Exception:
         emit({"ok": False, "errorCode": "unexpected"})
     return 0
@@ -1514,6 +2130,7 @@ def cmd_configure(args) -> int:
             existing = loaded
     except (OSError, ValueError, UnicodeDecodeError, TypeError):
         existing = {}
+    start_fingerprint = current_config_fingerprint()
 
     try:
         default_email = (
@@ -1617,24 +2234,44 @@ def cmd_configure(args) -> int:
     if patient_id:
         config["patientId"] = patient_id
     try:
+        deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
+        auth, jar = _verify_new_credentials(config, deadline)
+    except ApiError as error:
+        messages = {
+            "bad_credentials": "LibreLink Up rejected the email or password. Check the account region.",
+            "rate_limited": "Too many requests. Try again later.",
+            "network": "Cannot reach LibreLink Up. Check the connection and try again.",
+            "auth": "LibreLink Up authorization failed. Try again.",
+            "invalid_response": "Unexpected response from LibreLink Up.",
+        }
+        print(
+            messages.get(error.code, "Could not sign in to LibreLink Up."),
+            file=sys.stderr,
+        )
+        return 1
+    except OSError:
+        print("Could not save credentials.", file=sys.stderr)
+        return 1
+    try:
         with fetch_lock():
-            backup = _backup_account_state()
-            try:
-                clear_account_state()
-                atomic_write(
-                    path, json.dumps(config, indent=2, ensure_ascii=False) + "\n"
-                )
-            except BaseException:
-                _restore_account_state(backup)
-                raise
-    except ApiError:
-        print("Another refresh is still running. Try again.", file=sys.stderr)
+            _commit_credentials(
+                config,
+                email_hash(email),
+                auth,
+                jar,
+                expected_fingerprint=start_fingerprint,
+            )
+    except ApiError as error:
+        if error.code == "conflict":
+            print("Account changed while signing in. Try again.", file=sys.stderr)
+        else:
+            print("Another refresh is still running. Try again.", file=sys.stderr)
         return 1
     except OSError:
         print("Could not save credentials.", file=sys.stderr)
         return 1
     print(f"Saved LibreLink Up credentials to {path} (mode 0600).")
-    print("Cached auth and readings were cleared; the next fetch logs in again.")
+    print("Signed in successfully; old cached readings were cleared.")
     return 0
 
 
@@ -1653,6 +2290,12 @@ def main(argv=None) -> int:
         "account-info", help="print non-secret saved account fields for the panel"
     )
     commands.add_parser(
+        "alert-claim", help="atomically reserve an alert before notify-send runs"
+    )
+    commands.add_parser(
+        "alert-result", help="record notify-send delivery result for an alert claim"
+    )
+    commands.add_parser(
         "logout", help="remove saved credentials and all cached account data"
     )
     configure = commands.add_parser("configure", help="save account credentials")
@@ -1668,6 +2311,10 @@ def main(argv=None) -> int:
         return cmd_save_credentials()
     if args.command == "account-info":
         return cmd_account_info()
+    if args.command == "alert-claim":
+        return cmd_alert_claim()
+    if args.command == "alert-result":
+        return cmd_alert_result()
     if args.command == "logout":
         return cmd_logout()
     return cmd_fetch()

@@ -76,16 +76,18 @@ Open the widget panel and sign in directly in the panel:
 3. Leave **Patient ID** empty to use the first connection, or enter a
    specific patient UUID for accounts with several connections.
 4. Press **Sign in and save**. The password is sent to the local helper over
-   stdin (never as a command-line argument), saved to
-   `~/.config/omarchy/librelink-up.json` with mode `0600`, and fresh data is
-   fetched immediately.
+   stdin (never as a command-line argument). The helper first verifies the new
+   sign-in and only then replaces the saved credentials, cached auth, cookies
+   and account state in `~/.config/omarchy/librelink-up.json` (mode `0600`),
+   and the panel fetches fresh data immediately. If verification fails, the
+   previous account state is left untouched.
 
 The password is stored in plain text in that private file (no keyring is
-used). To change the region, account or patient later, open the panel and
-press **Change sign-in details**. The **Sign out** button in the panel header
-(next to refresh and close) removes the local credentials and all account
-state (auth token, cookies, cached readings, alert cooldown) and reopens the
-sign-in form.
+used). To change the region, account or patient later, open **Settings** at the
+bottom of the panel and choose **Change sign-in details**. **Sign out** also
+lives in **Settings**: it removes the local credentials and all account
+state (auth token, cookies, cached readings, refresh error, alert state) and
+reopens the sign-in form.
 
 CLI alternative:
 
@@ -146,11 +148,19 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
   10 minutes ahead) are ignored, a backwards clock jump does not reopen the
   cooldown, and switching patient resets the previous patient's cooldown.
 - Cooldown between notifications: **5, 10 or 15 minutes** (default 5),
-  chosen with the separate buttons in the panel. The cooldown state is saved
-  in `~/.local/state/omarchy/librelink-up-alerts.json` before notifying, so a
-  shell restart does not reset it.
+  chosen in the panel's **Settings** view. Delivery is coordinated
+  atomically through `~/.local/state/omarchy/librelink-up-alerts.json`: a
+  60-second pending claim prevents duplicate notifications between bar
+  instances while delivery is in flight, and the cooldown is committed only
+  after `notify-send` exits successfully. A failed delivery is recorded
+  separately, shown in the tooltip, does not consume the cooldown, and is
+  not retried automatically for the same reading; a later new reading can
+  notify. If the delivery result cannot be recorded, the same reading is
+  suppressed for the current shell session; after a shell restart and
+  pending-lease expiry it may be retried. Claims are bound to the account
+  session and patient, so logout or changing account/patient discards them.
 - Only the primary screen's bar instance sends notifications and plays sounds.
-- **Alerts: on/off** toggle in the panel. Turning alerts off silences both
+- **Alerts: on/off** toggle in **Settings**. Turning alerts off silences both
   notifications and sound.
 - Only the `warning` sound is used (`alertSound` setting is always
   `warning`). If `canberra-gtk-play` or the sound theme is missing, the
@@ -161,7 +171,10 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
 - Data goes directly from your machine to LibreLink Up; there is no telemetry,
   analytics or third-party server.
 - Allowed HTTPS hosts are exactly the regional hosts in the table above.
-  Redirects to other hosts or plain HTTP are refused. Each request has a
+  Authorized requests only follow same-origin redirects (same host and port);
+  cross-host redirects never receive the auth token or account header. The
+  interregional login redirect is handled explicitly by repeating the login
+  on the allowlisted regional host. Each request has a
   15-second socket timeout, a whole refresh has a 30-second end-to-end
   deadline that also interrupts blocking DNS, connect or response-header
   waits, and responses are limited to 2 MB; graph data is limited to the last
@@ -193,8 +206,18 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
   a server correction for the same timestamp, and a changed patient is also
   ordered by the same ordinal. A stale fetch returns the newer authoritative
   snapshot instead of printing its own older one. Errors and cache writes are
-  skipped once the fetch deadline has expired, and error cache publication
-  never replaces a good reading.
+  skipped once the fetch deadline has expired. A refresh error never replaces
+  a good cached reading; instead it is published separately so the panel can
+  show the failure while retaining the last reading with its age.
+- New readings are chosen as the newest valid measurement across the graph
+  response and connection endpoints; a graph response for another patient is
+  rejected. Freshness is derived from the measurement timestamp, not the
+  request time: old readings are dimmed/marked in the bar and panel with an
+  explicit stale/offline warning and age, and graph history is split into
+  segments across gaps instead of drawing a line through missing data.
+- Saved sign-in changes are verified against LibreLink Up before any existing
+  credentials, auth, cookies, cache or alert state are replaced; failed
+  verification preserves the old account state.
 - Logout removes the credentials and every account state file, and reports an
   error instead of claiming success if any removal fails (for example a
   permission error). Atomic writes use mode `0600`, `fsync` and rename, clean
@@ -203,39 +226,51 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
   unrelated files with similar names. Corrupt or partial files are validated
   and ignored safely.
 - Auto-refresh is every 5 minutes by default (options: off, 1, 5, 10, 15),
-  leader (primary screen) only. Change it with the auto-refresh button in the
-  panel or the `refreshMinutes` setting; `0` disables periodic refresh. Data
+  leader (primary screen) only. Change it in the panel's **Settings** view or with the `refreshMinutes` setting; `0` disables periodic refresh. Data
   is still fetched once at shell startup and on manual refresh.
 - Files:
   - `~/.config/omarchy/librelink-up.json` (mode `0600`) — email, password,
-    region, optional patient ID, API version (`lluVersion`) and a random
-    session ID (legacy files are migrated once automatically).
+    region, optional patient ID, saved client version (`version`, from the
+    `lluVersion` setting) and a random session ID (legacy files are migrated
+    once automatically).
   - `~/.local/state/omarchy/librelink-up-auth.json` (mode `0600`) — cached
     auth token, expiry, issue time and session binding, keyed by a hash of the
     account email.
   - `~/.local/state/omarchy/librelink-up-cookies.txt` (mode `0600`) — session
     cookies.
   - `~/.local/state/omarchy/librelink-up-cache.json` (mode `0600`) —
-    normalized readings and graph only (plus opaque ordering metadata); no
-    password, token or email.
+    the normalized current reading, target range, graph, patient display
+    name/patientId, sensor metadata (activation time, warmup and product type)
+    and opaque session/ordering metadata; no password, token or email.
   - `~/.local/state/omarchy/librelink-up-meta.json` (mode `0600`) — per-session
     fetch ordering counter; removed on logout/credential change.
-  - `~/.local/state/omarchy/librelink-up-alerts.json` — last alert time,
-    last alerted reading timestamp, status and patient binding.
+  - `~/.local/state/omarchy/librelink-up-error.json` — latest failed refresh
+    while a good cached reading is retained; removed on success, logout or
+    credential change.
+  - `~/.local/state/omarchy/librelink-up-alerts.json` — last delivered alert,
+    pending delivery claim, last delivery result, session/patient binding and
+    delivery result.
   - `~/.local/state/omarchy/librelink-up.lock` and
     `librelink-up-login.lock` — flock files (persistent, contain no data).
 - The helper never prints the password or token to stdout/stderr.
 
 ## Panel and settings
 
-- Header: account title, reading age, status, **Refresh**, **Sign out** and
-  **Close** buttons.
-- Current value, unit, trend arrow, status pill, target range and stale-data
-  warning when the last refresh failed.
-- Graph card with target band; time range buttons **3 / 6 / 12 / 24 h**;
-  unit buttons **mmol/L / mg/dL**; auto-refresh button cycling
-  **off → 1 → 5 → 10 → 15 min**; alert toggle and separate cooldown buttons
-  **5 / 10 / 15 min**.
+- Header: account title, reading age, status, **Refresh** and **Close**
+  buttons.
+- Current value, unit, trend arrow, status pill, target range, age, and an
+  explicit stale/offline or refresh-error warning. Old readings are dimmed
+  and marked on the bar without hiding their measured age.
+- Sensor lifetime warning (when LibreLink Up provides sensor data) while
+  warming up, during the last 3 days, or after expiry. With 3 or more days
+  left no sensor line is shown.
+- Graph card with target band and visible gaps where history is missing.
+- One **Settings** button at the bottom of the panel opens the unified
+  settings view with all existing controls in one place: graph time range
+  **3 / 6 / 12 / 24 h**, auto-refresh **off → 1 → 5 → 10 → 15 min**, units
+  **mmol/L / mg/dL**, alerts on/off with cooldown **5 / 10 / 15 min**,
+  **Change sign-in details**, and **Sign out**. The same settings view is
+  available with or without data.
 - Settings are stored inline in `~/.config/omarchy/shell.json` for this
   widget; the plugin only updates its own entry via the bar API and never
   rewrites other user configuration.
@@ -243,7 +278,7 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
 | Setting | Default | Description |
 | --- | --- | --- |
 | `refreshMinutes` | `5` | Auto-refresh interval: `0` (off), `1`, `5`, `10`, `15`. |
-| `unit` | `mmol` | Display unit: `mmol` or `mgdl`. |
+| `unit` | `auto` | Display unit: `auto` (from the shell locale: mg/dL in US, DE, FR, JP and other mg/dL regions; mmol/L otherwise), `mmol` or `mgdl`. An explicit choice is kept. |
 | `rangeHours` | `12` | Graph range: `3`, `6`, `12` or `24`. |
 | `alerts` | `true` | Out-of-range notifications and sound on/off. |
 | `alertMinutes` | `5` | Notification cooldown: `5`, `10` or `15` minutes. |
@@ -254,11 +289,12 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
 
 ```bash
 omarchy-shell io.github.lokeeee00.librelink status   # JSON state, no secrets
-omarchy-shell io.github.lokeeee00.librelink open
-omarchy-shell io.github.lokeeee00.librelink close
+omarchy-shell io.github.lokeeee00.librelink open     # alias: show
+omarchy-shell io.github.lokeeee00.librelink close    # alias: hide
 omarchy-shell io.github.lokeeee00.librelink toggle
 omarchy-shell io.github.lokeeee00.librelink refresh
 omarchy-shell io.github.lokeeee00.librelink setup    # open panel + sign-in form
+omarchy-shell io.github.lokeeee00.librelink settings # open unified Settings view
 omarchy-shell io.github.lokeeee00.librelink logout
 ```
 
@@ -273,7 +309,8 @@ If you also want to delete local account data and settings:
 
 ```bash
 rm -f ~/.config/omarchy/librelink-up.json
-rm -f ~/.local/state/omarchy/librelink-up-{auth.json,cookies.txt,cache.json,alerts.json,meta.json}
+rm -f ~/.local/state/omarchy/librelink-up-{auth.json,cookies.txt,cache.json,error.json,alerts.json,meta.json}
+rm -f ~/.local/state/omarchy/librelink-up.lock ~/.local/state/omarchy/librelink-up-login.lock
 ```
 
 Optionally remove the `io.github.lokeeee00.librelink` entry from
@@ -308,6 +345,7 @@ the pure state-machine tests plus isolated Python subprocess tests.
 | `no_connection` | No shared sensor/patient connection found. |
 | `invalid_response` | Unexpected or oversized API response. |
 | `busy` | Another refresh is still running; try again. |
+| `conflict` | Account state changed while signing in (e.g. logout in another panel); try again. |
 | `unexpected` | Other error (e.g. unsupported client version; try updating `lluVersion`). |
 
 ## Limitations
@@ -315,13 +353,26 @@ the pure state-machine tests plus isolated Python subprocess tests.
 - Unofficial API; Abbott can change or block it at any time, including
   requiring a newer client version (`lluVersion`).
 - Reading timestamps come from the LibreLink Up service; a sensor that has
-  not uploaded recently shows an older reading age.
+  not uploaded recently is shown as stale/offline with its age. Readings
+  older than 15 minutes are considered stale and older than 60 minutes
+  offline; the graph splits segments across gaps longer than 30 minutes.
 - Notifications require `notify-send` and a notification daemon; sound also
-  requires `canberra-gtk-play` and a sound theme.
+  requires `canberra-gtk-play` and a sound theme. A failed notification is
+  recorded as a delivery failure and shown in the tooltip, but the same
+  reading is not retried automatically.
+- Refresh intervals are fixed; there is no exponential backoff with jitter
+  for repeated network or rate-limit failures.
 - Password is stored locally in a mode-`0600` file, not in a system keyring.
 - The plugin is designed for personal use. It is not a medical device; do not
   use it for treatment decisions or as a replacement for the official app or
   sensor alarms.
+
+- LibreLink Up does not report sensor lifetime. The plugin estimates expiry
+  from sensor activation time and product type automatically: 15 days for
+  type 4 and 14 days for other types. A warning is shown while warming up,
+  when less than 3 days remain, or after expiry; otherwise no sensor line is
+  shown. This is an estimate, and if the API omits sensor data the warning is
+  hidden.
 
 ## Русский
 
@@ -340,15 +391,28 @@ Abbott и LibreLink Up; используется недокументирова�
   `omarchy plugin enable io.github.lokeeee00.librelink --section centerEnd`.
 - Вход выполняется прямо в панели виджета (кнопка «Изменить данные входа»):
   email, пароль, регион (для РФ — `RU`), при необходимости Patient ID.
-  Маленькая кнопка выхода в заголовке панели (рядом с обновлением и
-  закрытием) удаляет локальные данные входа и кэш и снова открывает форму
-  входа.
+  Новые данные сначала проверяются входом в LibreLink Up и только потом
+  заменяют сохранённые учётные данные, токен, cookies и кэш; при ошибке
+  прежнее состояние аккаунта сохраняется. Все настройки и действия аккаунта
+  (изменить данные входа, выйти) собраны в разделе «Настройки» по единой
+  кнопке внизу панели. Выход удаляет локальные данные входа, кэш, ошибку
+  обновления и состояние уведомлений и снова открывает форму входа.
+- Устаревшие показания не выглядят текущими: в панели и на панели виджета
+  показываются возраст и явный статус stale/offline, старые значения
+  приглушаются; разрывы в истории графика больше 30 минут не соединяются
+  линией. Ошибка обновления при наличии кэша показывается отдельно, не
+  стирая последнее измерение.
 - Регион: helper сам обрабатывает редирект `/llu/auth/login`
   (`data.redirect` + `data.region`) и переключается на нужный сервер; при
   неверном регионе покажет ошибку `bad_credentials`.
+- Срок датчика оценивается автоматически по времени активации и типу: 15 дней для типа 4 и 14 дней для остальных. Предупреждение показывается при прогреве, когда до окончания осталось меньше трёх дней, и когда срок истёк; если осталось три дня или больше, строка не показывается. Это оценка; если API не передал данные датчика, предупреждение скрыто.
+- Единая кнопка «Настройки» внизу панели открывает все параметры: диапазон графика 3 / 6 / 12 / 24 ч, автообновление, единицы, уведомления и интервал, а также смену данных входа и выход из аккаунта. Единицы по умолчанию выбираются по локали оболочки (mg/dL для US/DE/FR/JP и других стран с mg/dL, иначе mmol/L); явный выбор сохраняется.
 - Уведомления `notify-send` при выходе сахара за целевой диапазон: только
-  для свежих новых показаний, не чаще выбранного интервала (отдельные кнопки
-  5 / 10 / 15 минут, по умолчанию 5). Уведомления сопровождаются звуком
+  для свежих новых показаний, не чаще выбранного интервала (5 / 10 / 15 минут, по умолчанию 5, в разделе «Настройки»). Доставка атомарно согласуется через
+  файл состояния: ожидающее подтверждение уведомление не даёт дубликатов при
+  нескольких панелях или перезапуске shell, а интервал начинается только
+  после успешного завершения `notify-send`; ошибка доставки сохраняется
+  отдельно и показывается в подсказке. Уведомления сопровождаются звуком
   предупреждения через `canberra-gtk-play --id=dialog-warning`; звук
   отключается вместе с уведомлениями.
 - Автообновление — 1, 5, 10 или 15 минут (по умолчанию 5; можно выключить).
@@ -357,7 +421,7 @@ Abbott и LibreLink Up; используется недокументирова�
 - Удаление: `omarchy plugin disable io.github.lokeeee00.librelink`, затем
   `omarchy plugin remove io.github.lokeeee00.librelink`; локальные данные
   удаляются из `~/.config/omarchy/librelink-up.json` и
-  `~/.local/state/omarchy/librelink-up-*`.
+  `~/.local/state/omarchy/librelink-up*`.
 
 ## License
 

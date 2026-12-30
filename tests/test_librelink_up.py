@@ -3,7 +3,6 @@ import importlib.util
 import io
 import json
 import os
-import select
 import stat
 import subprocess
 import sys
@@ -13,7 +12,7 @@ import time
 import unittest
 import urllib.error
 import urllib.parse
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -68,6 +67,16 @@ def login_response():
                 "duration": 7200,
             },
         },
+    }
+
+
+def verified_auth(token="verified-token"):
+    return {
+        "token": token,
+        "userId": "user-123",
+        "expires": NOW + 7200,
+        "host": L.DEFAULT_HOST,
+        "obtainedAt": NOW,
     }
 
 
@@ -126,6 +135,30 @@ class HelperTests(unittest.TestCase):
                 NOW,
             )
         )
+
+    def test_parse_sensor_validates_activation_and_limits(self):
+        now = NOW
+        self.assertEqual(
+            L.parse_sensor({"a": now - 3600, "w": 30, "pt": 4}, now),
+            {"activatedAt": now - 3600, "warmupMinutes": 30, "productType": 4},
+        )
+        self.assertEqual(
+            L.parse_sensor({"a": now - 60}, now),
+            {"activatedAt": now - 60, "warmupMinutes": 0, "productType": 0},
+        )
+        invalid = [
+            None,
+            [],
+            {},
+            {"a": 1},
+            {"a": now + 601},
+            {"a": now - 60, "w": -1},
+            {"a": now - 60, "w": 1441},
+            {"a": now - 60, "pt": -1},
+            {"a": now - 60, "pt": 101},
+        ]
+        for raw in invalid:
+            self.assertIsNone(L.parse_sensor(raw, now), raw)
 
     def test_normalize_target_handles_mgdl_and_mmol(self):
         self.assertEqual(L.normalize_target(70, 70), 70)
@@ -315,9 +348,29 @@ class HttpTests(unittest.TestCase):
                 request, None, 302, "Found", {}, "http://api-eu.libreview.io/x"
             )
         )
-        self.assertIsNotNone(
+        self.assertIsNone(
             handler.redirect_request(
                 request, None, 302, "Found", {}, "https://api-us.libreview.io/x"
+            )
+        )
+        self.assertIsNone(
+            handler.redirect_request(
+                request, None, 302, "Found", {}, "https://api-eu.libreview.io:8443/x"
+            )
+        )
+        self.assertIsNone(
+            handler.redirect_request(
+                request, None, 302, "Found", {}, "https://user@api-eu.libreview.io/x"
+            )
+        )
+        self.assertIsNotNone(
+            handler.redirect_request(
+                request, None, 302, "Found", {}, "https://api-eu.libreview.io:443/x"
+            )
+        )
+        self.assertIsNotNone(
+            handler.redirect_request(
+                request, None, 302, "Found", {}, "/llu/connections/next"
             )
         )
 
@@ -729,6 +782,111 @@ class SnapshotTests(unittest.TestCase):
             [p["t"] for p in snap["graph"]], [self.now - 1200, self.now - 600]
         )
 
+    def test_snapshot_rejects_graph_connection_for_another_patient(self):
+        wrong = connection(patientId="patient-b", firstName="Wrong")
+        graph = {
+            "connection": wrong,
+            "graphData": [self.graph_point(self.now - 60, 150, 2)],
+        }
+        with (
+            mock.patch.object(L, "build_opener", return_value=self.opener),
+            mock.patch.object(L, "load_cookies", return_value=self.fake_jar),
+            mock.patch.object(L, "save_cookies"),
+            mock.patch.object(
+                L, "request_json", side_effect=self.fake_api([connection()], graph)
+            ),
+        ):
+            with self.assertRaises(L.ApiError) as ctx:
+                L.build_snapshot()
+        self.assertEqual(ctx.exception.code, "invalid_response")
+        self.assertFalse(L.cache_path().exists())
+
+    def test_snapshot_picks_newest_valid_measurement_across_sources(self):
+        stale_connection = connection()
+        stale_connection["glucoseMeasurement"] = self.graph_point(
+            self.now - 3600, 88, 1
+        )
+        newest_readings = [
+            self.graph_point(self.now - 300, 99, 2),
+            self.graph_point(self.now - 60, 145, 5),
+        ]
+        graph = {
+            "connection": stale_connection,
+            "graphData": list(reversed(newest_readings)),
+        }
+        with (
+            mock.patch.object(L, "build_opener", return_value=self.opener),
+            mock.patch.object(L, "load_cookies", return_value=self.fake_jar),
+            mock.patch.object(L, "save_cookies"),
+            mock.patch.object(
+                L,
+                "request_json",
+                side_effect=self.fake_api([stale_connection], graph),
+            ),
+        ):
+            snap = L.build_snapshot()
+        self.assertEqual(snap["current"]["timestamp"], self.now - 60)
+        self.assertEqual(snap["current"]["mgdl"], 145)
+        self.assertEqual(snap["current"]["trendArrow"], 5)
+
+    def test_snapshot_uses_valid_connection_measurement_when_graph_one_is_corrupt(self):
+        graph_connection = connection()
+        graph_connection["glucoseMeasurement"] = {
+            "FactoryTimestamp": "bad",
+            "ValueInMgPerDl": 999,
+        }
+        valid_connection = connection()
+        valid_connection["glucoseMeasurement"] = self.graph_point(
+            self.now - 120, 123, 4
+        )
+        graph = {
+            "connection": graph_connection,
+            "graphData": [self.graph_point(self.now - 600, 95, 1)],
+        }
+        with (
+            mock.patch.object(L, "build_opener", return_value=self.opener),
+            mock.patch.object(L, "load_cookies", return_value=self.fake_jar),
+            mock.patch.object(L, "save_cookies"),
+            mock.patch.object(
+                L,
+                "request_json",
+                side_effect=self.fake_api([valid_connection], graph),
+            ),
+        ):
+            snap = L.build_snapshot()
+        self.assertEqual(snap["current"]["timestamp"], self.now - 120)
+        self.assertEqual(snap["current"]["mgdl"], 123)
+        self.assertEqual(snap["current"]["trendArrow"], 4)
+
+    def test_read_auth_ignores_malformed_field_types(self):
+        digest = L.email_hash("user@example.com")
+        base = {
+            "token": "token",
+            "userId": "user-123",
+            "expires": self.now + 7200,
+            "host": L.DEFAULT_HOST,
+            "emailHash": digest,
+            "sessionId": "a" * 32,
+            "obtainedAt": 1,
+        }
+        corrupt_values = {
+            "host": [],
+            "token": {"value": "x"},
+            "userId": 123,
+            "expires": [],
+            "emailHash": [],
+            "sessionId": [],
+            "obtainedAt": "bad",
+        }
+        path = self.state / "auth.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for key, bad in corrupt_values.items():
+            with self.subTest(key=key):
+                data = dict(base)
+                data[key] = bad
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assertIsNone(L.read_auth(path, digest, "a" * 32))
+
     def test_snapshot_graph_is_capped(self):
         points = [self.graph_point(self.now - 10 * (i + 1), 100, 3) for i in range(600)]
         graph = {"connection": connection(), "graphData": points}
@@ -817,15 +975,29 @@ class SnapshotTests(unittest.TestCase):
             {"ok": False, "errorCode": "network"},
         )
 
-        # Once real readings exist, errors must not replace them.
+        # Once real readings exist, errors must not replace them; instead they
+        # are published to the separate refresh-error state file.
         good_cache = '{"ok":true,"keep":1}'
         cache.write_text(good_cache, encoding="utf-8")
-        with mock.patch.object(
-            L, "build_snapshot", side_effect=L.ApiError("rate_limited")
-        ):
+
+        def fail_after_attempt(*args, **kwargs):
+            kwargs["attempt"].update({"fetchSeq": 5, "sessionId": "d" * 32})
+            raise L.ApiError("rate_limited")
+
+        with mock.patch.object(L, "build_snapshot", side_effect=fail_after_attempt):
             with redirect_stdout(io.StringIO()):
                 L.cmd_fetch()
         self.assertEqual(cache.read_text(encoding="utf-8"), good_cache)
+        self.assertEqual(
+            json.loads(L.error_state_path().read_text(encoding="utf-8")),
+            {
+                "ok": False,
+                "errorCode": "rate_limited",
+                "attemptedAt": NOW,
+                "attemptSeq": 5,
+                "sessionId": "d" * 32,
+            },
+        )
 
     def test_configure_writes_private_file_and_clears_auth(self):
         L.state_dir().mkdir(parents=True, exist_ok=True)
@@ -834,6 +1006,7 @@ class SnapshotTests(unittest.TestCase):
         L.cache_path().write_text('{"ok":true,"old":1}', encoding="utf-8")
         args = mock.Mock(email="new@example.com", region="RU", patient_id="patient-x")
         with (
+            mock.patch.object(L, "login", return_value=verified_auth()),
             mock.patch("builtins.input", return_value=""),
             mock.patch("getpass.getpass", return_value="new-password"),
         ):
@@ -845,8 +1018,10 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(saved["region"], "RU")
         self.assertEqual(saved["patientId"], "patient-x")
         self.assertEqual(stat.S_IMODE(self.creds.stat().st_mode), 0o600)
-        self.assertFalse(L.auth_path().exists())
-        self.assertFalse(L.cookie_path().exists())
+        auth = json.loads(L.auth_path().read_text(encoding="utf-8"))
+        self.assertEqual(auth["token"], "verified-token")
+        self.assertEqual(auth["sessionId"], saved["sessionId"])
+        self.assertTrue(L.cookie_path().exists())
         self.assertFalse(L.cache_path().exists())
 
     def test_configure_patient_id_clearing_and_email_change(self):
@@ -861,7 +1036,10 @@ class SnapshotTests(unittest.TestCase):
 
         # Explicit --patient-id "" clears the stored patient.
         args = mock.Mock(email="old@example.com", region="EU", patient_id="")
-        with mock.patch("getpass.getpass", return_value="old-pw"):
+        with (
+            mock.patch.object(L, "login", return_value=verified_auth()),
+            mock.patch("getpass.getpass", return_value="old-pw"),
+        ):
             rc = L.cmd_configure(args)
         self.assertEqual(rc, 0)
         saved = json.loads(self.creds.read_text(encoding="utf-8"))
@@ -871,6 +1049,7 @@ class SnapshotTests(unittest.TestCase):
         L.atomic_write(self.creds, json.dumps(base))
         args = mock.Mock(email=None, region=None, patient_id=None)
         with (
+            mock.patch.object(L, "login", return_value=verified_auth()),
             mock.patch("builtins.input", side_effect=["", "", "-"]),
             mock.patch("getpass.getpass", return_value=""),
         ):
@@ -884,6 +1063,7 @@ class SnapshotTests(unittest.TestCase):
         L.atomic_write(self.creds, json.dumps(base))
         args = mock.Mock(email=None, region=None, patient_id=None)
         with (
+            mock.patch.object(L, "login", return_value=verified_auth()),
             mock.patch("builtins.input", side_effect=["new@example.com", "", ""]),
             mock.patch("getpass.getpass", return_value="new-pw"),
         ):
@@ -892,6 +1072,65 @@ class SnapshotTests(unittest.TestCase):
         saved = json.loads(self.creds.read_text(encoding="utf-8"))
         self.assertNotIn("patientId", saved)
         self.assertEqual(saved["email"], "new@example.com")
+
+    def test_configure_failed_login_preserves_existing_account_state(self):
+        L.state_dir().mkdir(parents=True, exist_ok=True)
+        old_config = json.dumps(
+            {"email": "old@example.com", "password": "old-pw", "region": "EU"}
+        )
+        self.creds.write_text(old_config, encoding="utf-8")
+        files = {
+            L.auth_path(): '{"token":"old"}',
+            L.cookie_path(): "old-cookies",
+            L.cache_path(): '{"ok":true,"old":1}',
+            L.alert_path(): '{"lastAlertAt":123}',
+            L.error_state_path(): '{"ok":false,"errorCode":"network"}',
+            L.meta_path(): '{"sessionId":"old","nextFetchSeq":2}',
+        }
+        for path, text in files.items():
+            L.atomic_write(path, text)
+        args = mock.Mock(email="new@example.com", region="RU", patient_id="patient-new")
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                L, "login", side_effect=L.ApiError("bad_credentials")
+            ) as login,
+            mock.patch("getpass.getpass", return_value="new-password"),
+            redirect_stderr(err),
+        ):
+            rc = L.cmd_configure(args)
+        self.assertEqual(rc, 1)
+        self.assertIn("rejected", err.getvalue())
+        login.assert_called_once()
+        self.assertEqual(self.creds.read_text(encoding="utf-8"), old_config)
+        for path, text in files.items():
+            self.assertEqual(path.read_text(encoding="utf-8"), text, path)
+
+    def test_configure_conflicts_if_account_changes_during_login(self):
+        old_config = json.dumps(
+            {"email": "old@example.com", "password": "old-pw", "region": "EU"}
+        )
+        L.state_dir().mkdir(parents=True, exist_ok=True)
+        self.creds.write_text(old_config, encoding="utf-8")
+
+        def login_then_logout(*args, **kwargs):
+            self.creds.unlink()
+            return verified_auth()
+
+        args = mock.Mock(email="new@example.com", region="RU", patient_id="patient-new")
+        err = io.StringIO()
+        with (
+            mock.patch.object(L, "login", side_effect=login_then_logout) as login,
+            mock.patch("getpass.getpass", return_value="new-password"),
+            redirect_stderr(err),
+        ):
+            rc = L.cmd_configure(args)
+        self.assertEqual(rc, 1)
+        self.assertIn("Account changed", err.getvalue())
+        login.assert_called_once()
+        self.assertFalse(self.creds.exists())
+        for path in (L.auth_path(), L.cookie_path(), L.cache_path(), L.alert_path()):
+            self.assertFalse(path.exists(), path)
 
 
 class SaveCredentialsTests(unittest.TestCase):
@@ -916,7 +1155,11 @@ class SaveCredentialsTests(unittest.TestCase):
 
     def run_cli(self, raw):
         out = io.StringIO()
-        with mock.patch("sys.stdin", io.StringIO(raw)), redirect_stdout(out):
+        with (
+            mock.patch.object(L, "login", return_value=verified_auth()),
+            mock.patch("sys.stdin", io.StringIO(raw)),
+            redirect_stdout(out),
+        ):
             rc = L.cmd_save_credentials()
         self.assertEqual(rc, 0)
         lines = [line for line in out.getvalue().splitlines() if line]
@@ -942,12 +1185,30 @@ class SaveCredentialsTests(unittest.TestCase):
         self.assertEqual(saved["region"], "RU")
         self.assertEqual(saved["patientId"], "patient-x")
         self.assertEqual(stat.S_IMODE(self.creds.stat().st_mode), 0o600)
-        for path in (L.auth_path(), L.cookie_path(), L.cache_path(), L.alert_path()):
+        auth = json.loads(L.auth_path().read_text(encoding="utf-8"))
+        self.assertEqual(auth["token"], "verified-token")
+        self.assertEqual(auth["sessionId"], saved["sessionId"])
+        self.assertTrue(L.cookie_path().exists())
+        for path in (L.cache_path(), L.alert_path(), L.error_state_path()):
             self.assertFalse(path.exists(), path)
 
     def test_reads_one_line_while_stdin_stays_open(self):
         # The panel's Process keeps stdin open after writing the payload, so
         # save-credentials must finish on the trailing newline, not on EOF.
+        class OneLineStdin:
+            def __init__(self, line):
+                self.line = line
+                self.calls = 0
+
+            def readline(self, limit=-1):
+                self.calls += 1
+                if self.calls > 1:
+                    raise AssertionError("waiting for EOF instead of one line")
+                return self.line
+
+            def read(self, *args):
+                raise AssertionError("must not read stdin until EOF")
+
         payload = (
             json.dumps(
                 {
@@ -959,32 +1220,66 @@ class SaveCredentialsTests(unittest.TestCase):
             )
             + "\n"
         )
-        proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "bin" / "librelink_up.py"), "save-credentials"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=os.environ.copy(),
-        )
-        try:
-            proc.stdin.write(payload)
-            proc.stdin.flush()
-            ready, _, _ = select.select([proc.stdout], [], [], 5)
-            self.assertTrue(ready, "save-credentials waited for EOF")
-            self.assertEqual(json.loads(proc.stdout.readline()), {"ok": True})
-            proc.wait(timeout=5)
-            self.assertEqual(proc.returncode, 0)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            proc.stdin.close()
-            proc.stdout.close()
-            proc.stderr.close()
+        stdin = OneLineStdin(payload)
+        out = io.StringIO()
+        with (
+            mock.patch.object(L, "login", return_value=verified_auth()),
+            mock.patch("sys.stdin", stdin),
+            redirect_stdout(out),
+        ):
+            self.assertEqual(L.cmd_save_credentials(), 0)
+        self.assertEqual(stdin.calls, 1)
+        self.assertEqual(json.loads(out.getvalue()), {"ok": True})
         saved = json.loads(self.creds.read_text(encoding="utf-8"))
         self.assertEqual(saved["email"], "user@example.com")
         self.assertNotIn("patientId", saved)
+
+    def test_failed_commit_does_not_resurrect_logged_out_account(self):
+        payload = json.dumps(
+            {
+                "email": "old@example.com",
+                "password": "secret-password",
+                "region": "EU",
+                "patientId": "",
+            }
+        )
+        self.assertEqual(self.run_cli(payload), {"ok": True})
+        L.state_dir().mkdir(parents=True, exist_ok=True)
+        L.atomic_write(L.cache_path(), '{"ok":true,"old":1}')
+
+        def login_then_logout(*args, **kwargs):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(L.cmd_logout(), 0)
+            return verified_auth("raced-token")
+
+        out = io.StringIO()
+        new_payload = json.dumps(
+            {
+                "email": "new@example.com",
+                "password": "new-password",
+                "region": "RU",
+                "patientId": "patient-new",
+            }
+        )
+        with (
+            mock.patch.object(L, "login", side_effect=login_then_logout),
+            mock.patch("sys.stdin", io.StringIO(new_payload)),
+            redirect_stdout(out),
+        ):
+            self.assertEqual(L.cmd_save_credentials(), 0)
+        self.assertEqual(
+            json.loads(out.getvalue()), {"ok": False, "errorCode": "conflict"}
+        )
+        for path in (
+            self.creds,
+            L.auth_path(),
+            L.cookie_path(),
+            L.cache_path(),
+            L.alert_path(),
+            L.error_state_path(),
+            L.meta_path(),
+        ):
+            self.assertFalse(path.exists(), path)
 
     def test_account_info_prefills_form_without_exposing_password(self):
         out = io.StringIO()
@@ -1087,6 +1382,44 @@ class SaveCredentialsTests(unittest.TestCase):
                 self.assertEqual(result, {"ok": False, "errorCode": code})
                 self.assertEqual(self.creds.read_text(encoding="utf-8"), before)
 
+    def test_failed_login_preserves_existing_account_state(self):
+        payload = {
+            "email": "new@example.com",
+            "password": "new-password",
+            "region": "RU",
+            "patientId": "patient-new",
+        }
+        old_files = {
+            self.creds: json.dumps(
+                {"email": "old@example.com", "password": "old-pw", "region": "EU"}
+            ),
+            L.auth_path(): '{"token":"old-token"}',
+            L.cookie_path(): "old-cookies",
+            L.cache_path(): '{"ok":true,"old":1}',
+            L.alert_path(): '{"lastAlertAt":123}',
+            L.error_state_path(): '{"ok":false,"errorCode":"network"}',
+            L.meta_path(): '{"sessionId":"old","nextFetchSeq":2}',
+        }
+        for code in ("bad_credentials", "rate_limited", "network", "auth"):
+            with self.subTest(code=code):
+                for path, text in old_files.items():
+                    L.atomic_write(path, text)
+                out = io.StringIO()
+                with (
+                    mock.patch.object(
+                        L, "login", side_effect=L.ApiError(code)
+                    ) as login,
+                    mock.patch("sys.stdin", io.StringIO(json.dumps(payload) + "\n")),
+                    redirect_stdout(out),
+                ):
+                    self.assertEqual(L.cmd_save_credentials(), 0)
+                self.assertEqual(
+                    json.loads(out.getvalue()), {"ok": False, "errorCode": code}
+                )
+                login.assert_called_once()
+                for path, text in old_files.items():
+                    self.assertEqual(path.read_text(encoding="utf-8"), text, path)
+
 
 class LogoutTests(unittest.TestCase):
     def setUp(self):
@@ -1120,6 +1453,7 @@ class LogoutTests(unittest.TestCase):
                 "librelink-up-cookies.txt",
                 "librelink-up-cache.json",
                 "librelink-up-alerts.json",
+                "librelink-up-error.json",
             )
         ]
         for path in state_files:
@@ -1171,7 +1505,6 @@ class LogoutTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout), {"ok": True})
         self.assertFalse(self.creds.exists())
         self.assertFalse(cache.exists())
-
 
     def test_account_info_maps_saved_host_to_region_code(self):
         L.atomic_write(
@@ -1395,6 +1728,7 @@ class LockTests(unittest.TestCase):
             build.assert_called_once()
             self.assertEqual(json.loads(out.getvalue()), {"ok": True})
 
+
 class ConcurrencyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1512,9 +1846,14 @@ class ConcurrencyTests(unittest.TestCase):
                     }
                 )
                 out = io.StringIO()
-                with mock.patch("sys.stdin", io.StringIO(payload + "\n")):
-                    with redirect_stdout(out):
-                        self.assertEqual(L.cmd_save_credentials(), 0)
+                with (
+                    mock.patch.object(
+                        L, "login", return_value=verified_auth("new-verified")
+                    ),
+                    mock.patch("sys.stdin", io.StringIO(payload + "\n")),
+                    redirect_stdout(out),
+                ):
+                    self.assertEqual(L.cmd_save_credentials(), 0)
                 self.assertEqual(json.loads(out.getvalue()), {"ok": True})
             finally:
                 release.set()
@@ -1523,17 +1862,19 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertEqual(calls, ["/llu/auth/login"])
         self.assertEqual(events, [{"ok": False, "errorCode": "auth"}])
         self.assertFalse(L.cache_path().exists())
-        self.assertFalse(L.auth_path().exists())
-        self.assertFalse(L.cookie_path().exists())
         saved = json.loads(self.creds.read_text(encoding="utf-8"))
         self.assertEqual(saved["email"], "new@example.com")
-
+        auth = json.loads(L.auth_path().read_text(encoding="utf-8"))
+        self.assertEqual(auth["token"], "new-verified")
+        self.assertEqual(auth["sessionId"], saved["sessionId"])
+        self.assertTrue(L.cookie_path().exists())
 
     def test_fetch_lock_wait_stays_within_deadline(self):
         self.state.mkdir(parents=True, exist_ok=True)
         fd = os.open(L.lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
+
             def handle(request):
                 path = urllib.parse.urlsplit(request.full_url).path
                 if path == "/llu/auth/login":
@@ -1542,7 +1883,10 @@ class ConcurrencyTests(unittest.TestCase):
                     return FakeResponse(data)
                 if path.endswith("/graph"):
                     return FakeResponse(
-                        {"status": 0, "data": {"connection": connection(), "graphData": []}}
+                        {
+                            "status": 0,
+                            "data": {"connection": connection(), "graphData": []},
+                        }
                     )
                 return FakeResponse({"status": 0, "data": [connection()]})
 
@@ -1558,7 +1902,9 @@ class ConcurrencyTests(unittest.TestCase):
                     self.assertEqual(L.cmd_fetch(), 0)
                 elapsed = time.monotonic() - started
             self.assertLess(elapsed, 0.8)
-            self.assertEqual(json.loads(out.getvalue()), {"ok": False, "errorCode": "busy"})
+            self.assertEqual(
+                json.loads(out.getvalue()), {"ok": False, "errorCode": "busy"}
+            )
             self.assertFalse(L.cache_path().exists())
             self.assertFalse(L.auth_path().exists())
         finally:
@@ -1604,7 +1950,10 @@ class VersionTests(unittest.TestCase):
                     return FakeResponse(data)
                 if path.endswith("/graph"):
                     return FakeResponse(
-                        {"status": 0, "data": {"connection": connection(), "graphData": []}}
+                        {
+                            "status": 0,
+                            "data": {"connection": connection(), "graphData": []},
+                        }
                     )
                 return FakeResponse({"status": 0, "data": [connection()]})
 
@@ -1624,6 +1973,21 @@ class VersionTests(unittest.TestCase):
         with mock.patch.object(L, "cmd_fetch", return_value=0) as cmd_fetch:
             self.assertEqual(L.main(["fetch", "--version", "4.21.0"]), 0)
             cmd_fetch.assert_called_once_with("4.21.0")
+
+
+class CookieFileTests(unittest.TestCase):
+    def test_load_cookies_ignores_binary_and_oversized_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cookies.txt"
+            path.write_bytes(b"\xff\xfe\x00bad")
+            self.assertEqual(len(list(L.load_cookies(path))), 0)
+            target = L.http.cookiejar.MozillaCookieJar(str(path))
+            self.assertFalse(L._replace_cookie_jar_from_file(target, path))
+
+            path.write_bytes(b"x" * (L.MAX_COOKIE_FILE_BYTES + 1))
+            self.assertEqual(len(list(L.load_cookies(path))), 0)
+            target = L.http.cookiejar.MozillaCookieJar(str(path))
+            self.assertFalse(L._replace_cookie_jar_from_file(target, path))
 
 
 if __name__ == "__main__":

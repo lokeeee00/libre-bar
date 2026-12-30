@@ -10,10 +10,10 @@ const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", 
 const M = {};
 new Function("exports", source + `
 Object.assign(exports, {
-  normalizeSettings, nextRefresh, nextAlertMinutes, ALERT_SOUNDS, ALERT_SOUND_EVENTS, alertSoundEvent,
-  sanitizeText, normalizeErrorCode, parseSnapshot,
+  normalizeSettings, defaultUnitForLocale, nextRefresh, nextAlertMinutes, ALERT_SOUNDS, ALERT_SOUND_EVENTS, alertSoundEvent,
+  sanitizeText, normalizeErrorCode, normalizeSnapshot, parseSnapshot,
   parseResult, toDisplay, formatGlucose, formatDisplayValue, trendGlyph, trendKey,
-  glucoseStatus, ageInfo, parseAlertState, evaluateAlert, buildAlertNotification, niceStep, buildGraph,
+  glucoseStatus, ageInfo, freshnessInfo, parseAlertState, evaluateAlert, buildAlertNotification, niceStep, buildGraph, sensorInfo,
 });`)(M);
 
 const NOW = 1_800_000_000_000;
@@ -22,6 +22,7 @@ function snapshot(overrides = {}) {
   return {
     ok: true,
     fetchedAt: Math.floor(NOW / 1000),
+    sessionId: "a".repeat(32),
     patient: { name: "Anna Test", patientId: "patient-a" },
     current: { mgdl: 112.4, trendArrow: 3, timestamp: Math.floor(NOW / 1000) - 60, isHigh: false, isLow: false },
     targetLowMgdl: 70,
@@ -164,6 +165,14 @@ test("trend, status and age helpers", () => {
   assert.deepEqual(M.ageInfo(1000, 1000 * 1000 + 3 * 3600 * 1000), { unit: "hour", count: 3 });
   assert.deepEqual(M.ageInfo(1000, 1000 * 1000 + 48 * 3600 * 1000), { unit: "day", count: 2 });
   assert.equal(M.ageInfo(NaN, NOW), null);
+  const ts = Math.floor(NOW / 1000);
+  assert.deepEqual(M.freshnessInfo(ts - 60, NOW), { state: "fresh", seconds: 60 });
+  assert.equal(M.freshnessInfo(ts - 15 * 60, NOW).state, "fresh");
+  assert.equal(M.freshnessInfo(ts - 15 * 60 - 1, NOW).state, "stale");
+  assert.equal(M.freshnessInfo(ts - 60 * 60, NOW).state, "stale");
+  assert.equal(M.freshnessInfo(ts - 60 * 60 - 1, NOW).state, "offline");
+  assert.equal(M.freshnessInfo(ts - 2 * 3600, NOW).state, "offline");
+  assert.equal(M.freshnessInfo(NaN, NOW), null);
 });
 
 test("evaluateAlert throttles out-of-range notifications", () => {
@@ -177,7 +186,10 @@ test("evaluateAlert throttles out-of-range notifications", () => {
   assert.equal(r.notify, true);
   assert.equal(r.status, "high");
   assert.equal(r.reason, "out_of_range");
-  assert.deepEqual(r.state, { lastAlertAt: NOW, lastAlertedReadingAt: nowSec - 60, lastStatus: "high", lastPatientId: "patient-a" });
+  assert.deepEqual(r.state, {
+    lastAlertAt: NOW, lastAlertedReadingAt: nowSec - 60, lastStatus: "high",
+    lastPatientId: "patient-a", lastSessionId: "a".repeat(32), pending: null, delivery: null
+  });
   // Same reading timestamp is never re-notified, even after the cooldown.
   r = M.evaluateAlert(high(nowSec - 60), r.state, NOW + 31 * 60000, base);
   assert.equal(r.notify, false);
@@ -199,9 +211,78 @@ test("evaluateAlert throttles out-of-range notifications", () => {
   r = M.evaluateAlert(low, null, NOW, base);
   assert.equal(r.notify, true);
   assert.equal(r.status, "low");
-  assert.deepEqual(M.parseAlertState("bad"), { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "", lastPatientId: "" });
-  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: -5, lastAlertedReadingAt: 1e99, lastStatus: "x" })), { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "", lastPatientId: "" });
-  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low" })), { lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low", lastPatientId: "" });
+  const empty = { lastAlertAt: 0, lastAlertedReadingAt: 0, lastStatus: "", lastPatientId: "", lastSessionId: "", pending: null, delivery: null };
+  assert.deepEqual(M.parseAlertState("bad"), empty);
+  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: -5, lastAlertedReadingAt: 1e99, lastStatus: "x" })), empty);
+  assert.deepEqual(M.parseAlertState(JSON.stringify({ lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low" })), {
+    lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low",
+    lastPatientId: "", lastSessionId: "", pending: null, delivery: null
+  });
+});
+
+test("alert state tracks pending claims and delivery failures per account session", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  const cfg = M.normalizeSettings({ alerts: true, alertMinutes: 5, lluVersion: "4.16.0" });
+  const sessionA = "a".repeat(32);
+  const sessionB = "b".repeat(32);
+  const high = (ts, sessionId = sessionA, patientId = "patient-a") => snapshot({
+    sessionId,
+    patient: { name: "Anna Test", patientId },
+    current: { mgdl: 250, trendArrow: 4, timestamp: ts, isHigh: true, isLow: false },
+  });
+  const pending = {
+    token: "1".repeat(32), createdAt: NOW, expiresAt: NOW + 60000,
+    readingTimestamp: nowSec - 30, status: "high", sessionId: sessionA, patientId: "patient-a",
+    next: { lastAlertAt: NOW, lastAlertedReadingAt: nowSec - 30, lastStatus: "high", lastPatientId: "patient-a", lastSessionId: sessionA }
+  };
+  const delivery = {
+    status: "failed", at: NOW + 1000, exitCode: 1, sessionId: sessionA,
+    patientId: "patient-a", readingTimestamp: nowSec - 30, alertStatus: "high"
+  };
+  let r = M.evaluateAlert(high(nowSec - 30), { lastAlertAt: 0, pending }, NOW + 30000, cfg);
+  assert.equal(r.notify, false);
+  assert.equal(r.reason, "pending");
+  assert.deepEqual(r.state.pending, pending);
+  // An expired lease may be reclaimed (the helper clears it on claim).
+  r = M.evaluateAlert(high(nowSec - 30), { lastAlertAt: 0, pending }, NOW + 60000, cfg);
+  assert.equal(r.notify, true);
+  r = M.evaluateAlert(high(nowSec - 30), { delivery }, NOW + 30000, cfg);
+  assert.equal(r.notify, false);
+  assert.equal(r.reason, "delivery_failed");
+  // A new reading may try delivery again after a failed notification.
+  r = M.evaluateAlert(high(nowSec - 20), { delivery }, NOW + 30000, cfg);
+  assert.equal(r.notify, true);
+  // Confirmed delivery blocks only via its cooldown, not as a failure.
+  r = M.evaluateAlert(high(nowSec - 30), {
+    lastAlertAt: NOW, lastAlertedReadingAt: nowSec - 30, lastStatus: "high",
+    lastPatientId: "patient-a", lastSessionId: sessionA,
+    delivery: { ...delivery, status: "delivered", exitCode: 0 }
+  }, NOW + 30000, cfg);
+  assert.equal(r.notify, false);
+  assert.equal(r.reason, "same_reading");
+  // A new account session resets the old cooldown and failure record.
+  r = M.evaluateAlert(high(nowSec - 30, sessionB), {
+    lastAlertAt: NOW, lastAlertedReadingAt: nowSec - 30, lastStatus: "high",
+    lastPatientId: "patient-a", lastSessionId: sessionA, delivery
+  }, NOW + 30000, cfg);
+  assert.equal(r.notify, true);
+  assert.equal(r.state.lastSessionId, sessionB);
+  assert.equal(r.state.delivery, null);
+  // Malformed pending/delivery records are discarded independently.
+  const parsed = M.parseAlertState(JSON.stringify({
+    lastAlertAt: 1000, lastAlertedReadingAt: 500, lastStatus: "low",
+    pending: { ...pending, token: "bad" }, delivery: { ...delivery, exitCode: true }
+  }));
+  assert.equal(parsed.pending, null);
+  assert.equal(parsed.delivery, null);
+  assert.equal(parsed.lastAlertAt, 1000);
+});
+
+test("snapshot normalizes the public and cache session id forms", () => {
+  assert.equal(M.normalizeSnapshot(snapshot()).sessionId, "a".repeat(32));
+  assert.equal(M.normalizeSnapshot(snapshot({ sessionId: undefined, _sessionId: "c".repeat(32) })).sessionId, "c".repeat(32));
+  assert.equal(M.normalizeSnapshot(snapshot({ sessionId: "bad" })).sessionId, "");
+  assert.equal(M.normalizeSnapshot(snapshot({ sessionId: "a".repeat(32), _sessionId: "c".repeat(32) })).sessionId, "a".repeat(32));
 });
 
 test("notification sink text is localized, bounded and markup-free", () => {
@@ -246,6 +327,9 @@ test("buildGraph filters to the window and maps values into the plot", () => {
   const g = M.buildGraph(snap, { nowMs: NOW, rangeHours: 12, unit: "mmol", width: 400, height: 200, padding: { left: 34, right: 10, top: 12, bottom: 22 } });
   assert.equal(g.empty, false);
   assert.equal(g.points.length, 4);
+  assert.equal(g.segments.length, 4);
+  assert.equal(g.gaps.length, 3);
+  assert.ok(g.gaps.every((gap) => gap.x2 > gap.x1));
   assert.ok(g.points.every((p) => p.x >= 34 && p.x <= 390 && p.y >= 12 && p.y <= 178));
   assert.ok(g.points[0].x < g.points[1].x && g.points[1].x < g.points[2].x && g.points[2].x < g.points[3].x);
   assert.ok(g.current);
@@ -289,6 +373,38 @@ test("buildGraph appends the current measurement when graph is missing it", () =
   assert.equal(g.points.length, 2);
   assert.equal(g.points[1].mgdl, 120);
   assert.ok(g.current.x > g.points[0].x);
+  assert.equal(g.segments.length, 2);
+  assert.equal(g.gaps.length, 1);
+  assert.equal(g.gaps[0].x1, g.points[0].x);
+  assert.equal(g.gaps[0].x2, g.points[1].x);
+});
+
+test("buildGraph keeps dense samples in one segment without false gaps", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  const graph = [];
+  for (let i = 0; i < 6; i++) graph.push({ t: nowSec - i * 5 * 60, mgdl: 100 + i });
+  const g = M.buildGraph(snapshot({ graph }), { nowMs: NOW, rangeHours: 3, unit: "mmol", width: 400, height: 200 });
+  assert.equal(g.points.length, 6);
+  assert.equal(g.segments.length, 1);
+  assert.equal(g.segments[0].length, 6);
+  assert.equal(g.gaps.length, 0);
+});
+
+test("buildGraph accepts 15-minute cadence with jitter and splits missed samples", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  const graph = [];
+  for (let i = 0; i < 5; i++)
+    graph.push({ t: nowSec - i * 15.08 * 60, mgdl: 100 + i });
+  const g = M.buildGraph(snapshot({ graph }), { nowMs: NOW, rangeHours: 6, unit: "mmol", width: 400, height: 200 });
+  assert.equal(g.segments.length, 1);
+  assert.equal(g.segments[0].length, 5);
+  assert.equal(g.gaps.length, 0);
+
+  const withGap = graph.slice();
+  withGap.push({ t: nowSec - 5 * 15.08 * 60 - 31 * 60, mgdl: 110 });
+  const g2 = M.buildGraph(snapshot({ graph: withGap }), { nowMs: NOW, rangeHours: 6, unit: "mmol", width: 400, height: 200 });
+  assert.equal(g2.segments.length, 2);
+  assert.equal(g2.gaps.length, 1);
 });
 
 test("evaluateAlert covers cooldown boundaries, old readings, clock jumps and patient switches", () => {
@@ -361,7 +477,145 @@ test("lifecycle decisions cover process ordering, timeouts and account changes",
   assert.equal(Lifecycle.alertStateIsNewer({ lastAlertAt: 200, lastAlertedReadingAt: 10 }, { lastAlertAt: 100, lastAlertedReadingAt: 10 }), true);
   assert.equal(Lifecycle.alertStateIsNewer({ lastAlertAt: 100, lastAlertedReadingAt: 10 }, { lastAlertAt: 200, lastAlertedReadingAt: 10 }), false);
   assert.equal(Lifecycle.alertStateIsNewer({ lastAlertAt: 100, lastAlertedReadingAt: 10 }, { lastAlertAt: 100, lastAlertedReadingAt: 20 }), false);
+  // Pending claim and result updates order by event time and token.
+  const pendingA = { lastAlertAt: 0, lastAlertedReadingAt: 0, pending: { token: "a".repeat(32), createdAt: 500, expiresAt: 65000 } };
+  const pendingB = { ...pendingA, pending: { token: "b".repeat(32), createdAt: 600, expiresAt: 66000 } };
+  const failed = { lastAlertAt: 0, lastAlertedReadingAt: 0, pending: null, delivery: { status: "failed", exitCode: 1, at: 700 } };
+  assert.equal(Lifecycle.alertStateIsNewer(pendingA, { lastAlertAt: 0, lastAlertedReadingAt: 0, pending: null }), true);
+  assert.equal(Lifecycle.alertStateIsNewer(pendingA, pendingB), false);
+  assert.equal(Lifecycle.alertStateIsNewer(pendingB, failed), false);
+  assert.equal(Lifecycle.alertStateIsNewer(failed, pendingB), true);
+  assert.equal(Lifecycle.alertStateIsNewer({ ...pendingB, pending: null }, pendingB), false);
   assert.equal(Lifecycle.canNotify({ isLeader: true, saving: false, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), true);
   assert.equal(Lifecycle.canNotify({ isLeader: false, saving: false, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), false);
   assert.equal(Lifecycle.canNotify({ isLeader: true, saving: true, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), false);
+});
+
+test("sensor expiry estimates lifetime and warns under three days", () => {
+  const baseSec = Math.floor(NOW / 1000);
+  const withSensor = (sensor) => M.normalizeSnapshot(snapshot({ sensor }));
+  assert.equal(M.normalizeSnapshot(snapshot()).sensor, null);
+  assert.equal(M.sensorInfo(snapshot(), NOW), null);
+  assert.deepEqual(
+    withSensor({ activatedAt: baseSec - 3600, warmupMinutes: 30, productType: 4 }).sensor,
+    { activatedAt: baseSec - 3600, warmupMinutes: 30, productType: 4 }
+  );
+  assert.equal(withSensor({ activatedAt: 1 }).sensor, null);
+  assert.equal(withSensor({ activatedAt: baseSec, warmupMinutes: 2000 }).sensor, null);
+  assert.equal(withSensor({ activatedAt: baseSec, productType: 101 }).sensor, null);
+
+  // Exactly three days left is not yet "less than three days".
+  const threeDaysType4 = withSensor({ activatedAt: baseSec - 12 * 86400, warmupMinutes: 60, productType: 4 });
+  const boundary = M.sensorInfo(threeDaysType4, NOW);
+  assert.equal(boundary.days, 15);
+  assert.equal(boundary.state, "ok");
+  assert.equal(boundary.remainingSeconds, 3 * 86400);
+
+  const endingType4 = withSensor({ activatedAt: baseSec - 12 * 86400 - 1, warmupMinutes: 60, productType: 4 });
+  const ending = M.sensorInfo(endingType4, NOW);
+  assert.equal(ending.state, "ending");
+  assert.equal(ending.remainingSeconds, 3 * 86400 - 1);
+
+  const type3 = withSensor({ activatedAt: baseSec - 12 * 86400, warmupMinutes: 60, productType: 3 });
+  const endingType3 = M.sensorInfo(type3, NOW);
+  assert.equal(endingType3.days, 14);
+  assert.equal(endingType3.state, "ending");
+  assert.equal(endingType3.remainingSeconds, 2 * 86400);
+
+  const warming = withSensor({ activatedAt: baseSec - 600, warmupMinutes: 60, productType: 3 });
+  const warmingInfo = M.sensorInfo(warming, NOW);
+  assert.equal(warmingInfo.state, "warming");
+  assert.equal(warmingInfo.warmupRemainingSeconds, 3000);
+
+  const expired = withSensor({ activatedAt: baseSec - 20 * 86400, warmupMinutes: 60, productType: 4 });
+  const expiredInfo = M.sensorInfo(expired, NOW);
+  assert.equal(expiredInfo.state, "expired");
+  assert.equal(expiredInfo.remainingSeconds, 0);
+});
+
+test("default unit follows the locale until explicitly chosen", () => {
+  assert.equal(M.defaultUnitForLocale("en_US"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("en-US"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("en_GB"), "mmol");
+  assert.equal(M.defaultUnitForLocale("de_DE"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("fr_FR"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("ja_JP"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("ru_RU"), "mmol");
+  assert.equal(M.defaultUnitForLocale("pt_BR"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("pt_PT"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("it_IT"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("es_ES"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("pl_PL"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("tr_TR"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("id_ID"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("fil_PH"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("el_GR"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("th_TH"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("ur_PK"), "mgdl");
+  assert.equal(M.defaultUnitForLocale("de_AT"), "mgdl");
+  assert.equal(M.defaultUnitForLocale(""), "mmol");
+  assert.equal(M.defaultUnitForLocale(undefined), "mmol");
+  assert.equal(M.defaultUnitForLocale("en_US.UTF-8"), "mgdl");
+  assert.equal(M.normalizeSettings({}, "en_US").unit, "mgdl");
+  assert.equal(M.normalizeSettings({}, "en_GB").unit, "mmol");
+  assert.equal(M.normalizeSettings({ unit: "auto" }, "en_US").unit, "mgdl");
+  assert.equal(M.normalizeSettings({ unit: "bad" }, "de_DE").unit, "mgdl");
+  assert.equal(M.normalizeSettings({ unit: "mmol" }, "en_US").unit, "mmol");
+  assert.equal(M.normalizeSettings({ unit: "mgdl" }, "ru_RU").unit, "mgdl");
+  assert.equal(M.normalizeSettings({}, undefined).unit, "mmol");
+});
+
+test("English and Russian translations stay complete and in sync", () => {
+  const rootDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const en = JSON.parse(readFileSync(join(rootDir, "i18n", "en.json"), "utf8"));
+  const ru = JSON.parse(readFileSync(join(rootDir, "i18n", "ru.json"), "utf8"));
+  const flatten = (value) => {
+    if (typeof value === "string") return [value];
+    const out = [];
+    for (const k of Object.keys(value || {})) out.push(...flatten(value[k]));
+    return out;
+  };
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(ru).sort());
+  for (const key of Object.keys(en)) {
+    assert.ok(flatten(en[key]).length > 0, "empty English translation: " + key);
+    assert.ok(flatten(ru[key]).length > 0, "empty Russian translation: " + key);
+    assert.ok(flatten(en[key]).every((v) => v.trim().length > 0), "blank English translation: " + key);
+    assert.ok(flatten(ru[key]).every((v) => v.trim().length > 0), "blank Russian translation: " + key);
+  }
+  assert.ok(!/[\u0400-\u04FF]/.test(JSON.stringify(en)), "English catalog contains Cyrillic");
+
+  const errorCodes = [
+    "missing_credentials", "bad_credentials", "rate_limited", "network",
+    "auth", "no_connection", "invalid_response", "busy", "unexpected"
+  ];
+  const formErrors = [
+    "invalid_email", "invalid_password", "invalid_region", "invalid_patient_id",
+    "invalid_input", "save_failed", "unexpected", "conflict", "busy",
+    "bad_credentials", "rate_limited", "network", "auth", "no_connection",
+    "invalid_response"
+  ];
+  const required = [
+    ...errorCodes.map((c) => "error." + c),
+    ...formErrors.map((c) => "form.error." + c),
+    ...["low", "inRange", "high", "noData"].map((s) => "status." + s),
+    ...["fallingFast", "falling", "steady", "rising", "risingFast"].map((s) => "trend." + s),
+    "unit.mmol", "unit.mgdl",
+    "freshness.fresh", "freshness.stale", "freshness.offline",
+    "settings.title", "settings.done", "settings.tooltip",
+    "settings.section.graph", "settings.section.refresh", "settings.section.units",
+    "settings.section.alerts", "settings.section.account",
+    "settings.account.change", "settings.account.logout",
+    "sensor.expired", "sensor.expiredHint", "sensor.warming",
+    "sensor.remaining", "sensor.ending", "age.now",
+    "alerts.deliveryFailed", "alerts.sound.warning"
+  ];
+  for (const key of required) {
+    assert.ok(key in en, "missing English key: " + key);
+    assert.ok(key in ru, "missing Russian key: " + key);
+  }
+  for (const key of ["age.min", "age.hour", "age.day", "range.hours"]) {
+    assert.ok(en[key] && en[key].one && en[key].other, "English plural incomplete: " + key);
+    assert.ok(ru[key] && ru[key].one && ru[key].few && ru[key].many && ru[key].other,
+      "Russian plural incomplete: " + key);
+  }
 });

@@ -31,6 +31,7 @@ Panel {
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy"
   readonly property string cachePath: root.stateDir + "/librelink-up-cache.json"
   readonly property string alertStatePath: root.stateDir + "/librelink-up-alerts.json"
+  readonly property string errorStatePath: root.stateDir + "/librelink-up-error.json"
   readonly property var formatLocale: Qt.locale(Commons.I18n.formatLocale)
   readonly property var regionOptions: ["EU", "RU", "US", "DE", "FR", "JP", "AU", "CA", "LA", "AP", "AE", "EU2", "CN"]
 
@@ -40,15 +41,18 @@ Panel {
   }
 
   // ---- Settings (inline shell.json entry) ---------------------------------
-  readonly property var config: Model.normalizeSettings(settings)
+  readonly property var config: Model.normalizeSettings(settings, Commons.I18n.formatLocale)
 
   function saveSettings(patch) {
     var entry = { id: root.moduleName }
     for (var key in root.settings) if (key !== "id") entry[key] = root.settings[key]
-    var merged = Model.normalizeSettings(entry)
+    var hadExplicitUnit = entry.unit === "mmol" || entry.unit === "mgdl"
+    var patchHasUnit = !!patch && Object.prototype.hasOwnProperty.call(patch, "unit")
+    var merged = Model.normalizeSettings(entry, Commons.I18n.formatLocale)
     for (var k in patch) merged[k] = patch[k]
-    merged = Model.normalizeSettings(merged)
+    merged = Model.normalizeSettings(merged, Commons.I18n.formatLocale)
     for (var m in merged) entry[m] = merged[m]
+    if (!hadExplicitUnit && !patchHasUnit) entry.unit = "auto"
     root.settings = entry
     if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
       root.bar.shell.updateEntryInline(root.moduleName, entry)
@@ -69,11 +73,23 @@ Panel {
   property real now: Date.now()
   property var alertState: Model.parseAlertState("")
   property bool alertStateLoaded: false
+  property bool alertClaimInFlight: false
+  property bool alertDeliveryInFlight: false
+  property string alertFailedKey: ""
+  property string alertConflictRetryKey: ""
+  readonly property bool alertInFlight: root.alertClaimInFlight || root.alertDeliveryInFlight
   property int lastNotifyExit: -1
   property int lastSoundExit: -1
+  property bool sharedErrorPresent: false
+  property string sharedErrorCode: ""
+  property string sharedErrorSessionId: ""
+  property string errorSource: ""
   property bool pendingRefresh: false
   property bool refreshScheduled: false
   property int accountInfoSeq: 0
+  property bool settingsOpen: false
+  readonly property var sensorInfo: root.snapshot
+    ? Model.sensorInfo(root.snapshot, root.now) : null
 
   // In-panel login form. The password only lives here while the user types it
   // and is sent to the helper over stdin, never through process arguments.
@@ -92,6 +108,11 @@ Panel {
 
   readonly property bool outOfRange: root.snapshot !== null
     && Model.glucoseStatus(root.snapshot.current.mgdl, root.snapshot.targetLowMgdl, root.snapshot.targetHighMgdl) !== "inRange"
+  readonly property string freshnessState: {
+    if (!root.snapshot) return "unknown"
+    var info = Model.freshnessInfo(root.snapshot.current.timestamp, root.now)
+    return info ? info.state : "offline"
+  }
 
   readonly property var hostWindow: QsWindow.window
   readonly property bool isLeader: {
@@ -142,6 +163,66 @@ Panel {
     return strings.tn("age." + info.unit, info.count).arg(Commons.I18n.formatNumber(info.count))
   }
 
+  function freshnessText() {
+    if (root.freshnessState === "stale") return strings.t("freshness.stale")
+    if (root.freshnessState === "offline") return strings.t("freshness.offline")
+    return strings.t("freshness.fresh")
+  }
+
+  function freshnessMarker() {
+    if (root.freshnessState === "stale") return "!"
+    if (root.freshnessState === "offline") return "×"
+    return ""
+  }
+
+  function staleDetailText() {
+    if (!root.snapshot) return ""
+    var age = root.ageText(root.snapshot.current.timestamp)
+    if (root.errorCode === "") return age
+    var parts = []
+    if (root.freshnessState !== "fresh" && root.freshnessState !== "unknown")
+      parts.push(root.freshnessText())
+    parts.push(strings.t("panel.stale"))
+    if (age !== "") parts.push(age)
+    return parts.join(" · ")
+  }
+
+  function sensorDurationText(seconds) {
+    var total = Math.max(0, Math.floor(seconds))
+    if (total >= 86400) {
+      var days = Math.floor(total / 86400)
+      var hours = Math.floor((total % 86400) / 3600)
+      if (hours > 0) return strings.t("duration.dayHour").arg(days).arg(hours)
+      return strings.t("duration.days").arg(days)
+    }
+    if (total >= 3600) {
+      var wholeHours = Math.floor(total / 3600)
+      var minutes = Math.floor((total % 3600) / 60)
+      if (minutes > 0) return strings.t("duration.hourMin").arg(wholeHours).arg(minutes)
+      return strings.t("duration.hours").arg(wholeHours)
+    }
+    return strings.t("duration.minutes").arg(Math.max(1, Math.floor(total / 60)))
+  }
+
+  function sensorText() {
+    var info = root.sensorInfo
+    if (!info) return ""
+    if (info.state === "expired") return strings.t("sensor.expired")
+    if (info.state === "warming")
+      return strings.t("sensor.warming").arg(root.sensorDurationText(info.warmupRemainingSeconds))
+    return strings.t("sensor.remaining").arg(root.sensorDurationText(info.remainingSeconds))
+  }
+
+  function sensorWarningText() {
+    var info = root.sensorInfo
+    if (!info) return ""
+    if (info.state === "expired") return strings.t("sensor.expiredHint")
+    if (info.state === "warming") return root.sensorText()
+    if (info.state === "ending")
+      return strings.t("sensor.ending").arg(root.sensorDurationText(info.remainingSeconds))
+    return ""
+  }
+
   function targetText() {
     if (!root.snapshot) return ""
     var low = Model.formatGlucose(root.snapshot.targetLowMgdl, root.config.unit, num)
@@ -180,7 +261,9 @@ Panel {
     var code = root.saveErrorCode
     if (code === "") return ""
     var allowed = ["invalid_email", "invalid_password", "invalid_region",
-      "invalid_patient_id", "invalid_input", "save_failed", "busy", "unexpected"]
+      "invalid_patient_id", "invalid_input", "save_failed", "busy",
+      "bad_credentials", "rate_limited", "network", "auth", "no_connection",
+      "invalid_response", "conflict", "unexpected"]
     if (allowed.indexOf(code) === -1) code = "unexpected"
     return strings.t("form.error." + code)
   }
@@ -201,7 +284,8 @@ Panel {
   function barLabel() {
     if (root.snapshot) {
       var glyph = Model.trendGlyph(root.snapshot.current.trendArrow)
-      return root.glucoseText() + (glyph ? " " + glyph : "")
+      var marker = root.freshnessMarker()
+      return root.glucoseText() + (glyph ? " " + glyph : "") + (marker ? " " + marker : "")
     }
     if (root.loading) return "…"
     return "—"
@@ -211,8 +295,12 @@ Panel {
   // stacked on separate lines instead of overflowing the bar sideways.
   function verticalLines() {
     if (root.snapshot) {
+      var lines = [root.glucoseText()]
       var glyph = Model.trendGlyph(root.snapshot.current.trendArrow)
-      return glyph ? [root.glucoseText(), glyph] : [root.glucoseText()]
+      if (glyph) lines.push(glyph)
+      var marker = root.freshnessMarker()
+      if (marker) lines.push(marker)
+      return lines
     }
     if (root.loading) return ["…"]
     return ["—"]
@@ -227,6 +315,12 @@ Panel {
       var glyph = Model.trendGlyph(root.snapshot.current.trendArrow)
       parts.push(root.glucoseText() + " " + root.unitText() + (glyph ? " " + glyph : ""))
       parts.push(root.statusText())
+      var age = root.ageText(root.snapshot.current.timestamp)
+      if (age) parts.push(age)
+      if (root.freshnessState !== "fresh") parts.push(root.freshnessText())
+      if (root.sensorWarningText() !== "") parts.push(root.sensorWarningText())
+      if (root.alertState.delivery && root.alertState.delivery.status === "failed")
+        parts.push(strings.t("alerts.deliveryFailed"))
       if (root.errorCode !== "") parts.push(root.errorText(root.errorCode))
     } else if (root.errorCode !== "") {
       parts.push(root.errorText(root.errorCode))
@@ -237,10 +331,38 @@ Panel {
   }
 
   // ---- Fetching, alerts and cache sync ------------------------------------
-  function applySnapshotResult(parsed) {
+  function clearSharedError() {
+    root.sharedErrorPresent = false
+    root.sharedErrorCode = ""
+    root.sharedErrorSessionId = ""
+  }
+
+  function applySnapshotResult(parsed, source) {
+    var src = source || "fetch"
     if (parsed.ok) {
+      var keepShared = src === "cache" && root.sharedErrorPresent
+      if (keepShared && root.sharedErrorSessionId !== "" && parsed.sessionId !== ""
+          && root.sharedErrorSessionId !== parsed.sessionId) {
+        root.clearSharedError()
+        keepShared = false
+      }
+      var sameSession = !root.snapshot || !root.snapshot.sessionId || !parsed.sessionId
+        || root.snapshot.sessionId === parsed.sessionId
+      var keepFetch = src === "cache" && root.errorSource === "fetch" && sameSession && root.errorCode !== "missing_credentials"
       root.snapshot = parsed
-      root.errorCode = ""
+      if (src === "fetch") {
+        root.clearSharedError()
+        root.errorCode = ""
+        root.errorSource = ""
+      } else if (keepShared) {
+        root.errorCode = root.sharedErrorCode
+        root.errorSource = "shared"
+      } else if (keepFetch) {
+        root.errorSource = "fetch"
+      } else {
+        root.errorCode = ""
+        root.errorSource = ""
+      }
       root.maybeNotify(parsed)
     } else {
       // Without credentials old readings must not linger; other errors keep
@@ -250,13 +372,56 @@ Panel {
         if (!root.formOpen && !root.pendingRefresh && !root.saving) root.enterSetup()
       }
       root.errorCode = parsed.errorCode
+      root.errorSource = src
     }
     root.hasFetched = true
   }
 
   function applyCacheText(raw) {
     if (root.pendingRefresh || root.loggingOut || root.saving) return
-    root.applySnapshotResult(Model.parseResult(raw))
+    root.applySnapshotResult(Model.parseResult(raw), "cache")
+  }
+
+  function applyErrorStateText(raw) {
+    if (root.loggingOut || root.saving) return
+    var data = null
+    if (String(raw || "").length <= 65536) {
+      try { data = JSON.parse(String(raw || "")) } catch (e) { data = null }
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== false
+        || typeof data.errorCode !== "string") {
+      root.clearSharedErrorFromFile()
+      return
+    }
+    var code = Model.normalizeErrorCode(data.errorCode)
+    var sid = typeof data.sessionId === "string" && /^[0-9a-f]{32}$/.test(data.sessionId)
+      ? data.sessionId : ""
+    if (root.snapshot && root.snapshot.sessionId && sid && root.snapshot.sessionId !== sid) {
+      root.clearSharedErrorFromFile()
+      return
+    }
+    root.sharedErrorPresent = true
+    root.sharedErrorCode = code
+    root.sharedErrorSessionId = sid
+    root.applySnapshotResult({ ok: false, errorCode: code }, "shared")
+  }
+
+  function clearSharedErrorFromFile() {
+    var previous = root.sharedErrorCode
+    var clearActive = root.errorSource === "shared" && previous !== "" && root.errorCode === previous
+    root.clearSharedError()
+    if (clearActive) {
+      root.errorCode = ""
+      root.errorSource = ""
+    }
+  }
+
+  function clearErrorStateFromFile(fileExisted) {
+    root.clearSharedErrorFromFile()
+    if (fileExisted === true && root.errorSource === "fetch") {
+      root.errorCode = ""
+      root.errorSource = ""
+    }
   }
 
   function applyAlertStateText(raw) {
@@ -350,6 +515,7 @@ Panel {
     }
     root.lastAttemptAt = 0
     root.errorCode = "unexpected"
+    root.errorSource = "fetch"
   }
 
   // Out-of-range notifications: leader only, at most one per alertMinutes,
@@ -360,7 +526,34 @@ Panel {
     soundProcess.running = true
   }
 
+  function alertCooldownExpected(state) {
+    var s = state || Model.parseAlertState("")
+    return {
+      lastAlertAt: s.lastAlertAt,
+      lastAlertedReadingAt: s.lastAlertedReadingAt,
+      lastStatus: s.lastStatus,
+      lastPatientId: s.lastPatientId,
+      lastSessionId: s.lastSessionId
+    }
+  }
+
+  function stopAlertClaimWatchdogs() {
+    alertClaimWatchdog.stop()
+    alertClaimKillTimer.stop()
+  }
+
+  function stopAlertResultWatchdogs() {
+    alertResultWatchdog.stop()
+    alertResultKillTimer.stop()
+  }
+
+  function stopNotifyWatchdogs() {
+    notifyWatchdog.stop()
+    notifyKillTimer.stop()
+  }
+
   function maybeNotify(snap) {
+    if (root.alertInFlight) return
     if (!Lifecycle.canNotify({
       isLeader: root.isLeader,
       saving: root.saving,
@@ -369,25 +562,223 @@ Panel {
       alertStateLoaded: root.alertStateLoaded,
       hasSnapshot: !!(snap && snap.ok)
     })) return
+    var patientId = snap.patient && snap.patient.patientId ? snap.patient.patientId : ""
+    if (!snap.sessionId || !patientId) return
     var result = Model.evaluateAlert(snap, root.alertState, Date.now(), root.config)
     if (!result.notify) return
     var notification = Model.buildAlertNotification(snap, root.config.unit, num, function(key) {
       return strings.t(key)
     })
     if (!notification) return
-    root.alertState = result.state
-    alertStateFile.setText(JSON.stringify(result.state))
+    var attemptKey = snap.sessionId + ":" + patientId + ":" + snap.current.timestamp + ":" + result.status
+    if (root.alertFailedKey === attemptKey) return
+    alertClaimProcess.attemptKey = attemptKey
+    var nowMs = Date.now()
+    var payload = {
+      sessionId: snap.sessionId,
+      patientId: patientId,
+      readingTimestamp: snap.current.timestamp,
+      status: result.status,
+      nowMs: nowMs,
+      expected: root.alertCooldownExpected(root.alertState)
+    }
+    alertClaimProcess.epoch = root.accountEpoch
+    alertClaimProcess.sessionId = snap.sessionId
+    alertClaimProcess.patientId = patientId
+    alertClaimProcess.readingTimestamp = snap.current.timestamp
+    alertClaimProcess.alertStatus = result.status
+    alertClaimProcess.notificationTitle = notification.title
+    alertClaimProcess.notificationBody = notification.body
+    alertClaimProcess.payload = JSON.stringify(payload)
+    alertClaimProcess.started = false
+    alertClaimProcess.terminateRequested = false
+    alertClaimProcess.running = true
+    root.alertClaimInFlight = true
+    alertClaimKillTimer.stop()
+    alertClaimWatchdog.restart()
+  }
+
+  function finishAlertClaimStartFailed() {
+    if (!root.alertClaimInFlight) return
+    root.stopAlertClaimWatchdogs()
+    alertClaimProcess.payload = ""
+    if (alertClaimProcess.attemptKey !== "") {
+      root.alertFailedKey = alertClaimProcess.attemptKey
+      alertClaimProcess.attemptKey = ""
+    }
+    root.alertClaimInFlight = false
+    alertStateFile.reload()
+  }
+
+  function onAlertClaimWatchdog() {
+    if (!root.alertClaimInFlight) return
+    if (alertClaimProcess.running) root.terminateProcess(alertClaimProcess, alertClaimKillTimer)
+    else root.finishAlertClaimStartFailed()
+  }
+
+  function finishAlertClaim(raw) {
+    if (!root.alertClaimInFlight) return
+    root.stopAlertClaimWatchdogs()
+    alertClaimProcess.payload = ""
+    var epoch = alertClaimProcess.epoch
+    var claimSession = alertClaimProcess.sessionId
+    var claimPatient = alertClaimProcess.patientId
+    var claimReading = alertClaimProcess.readingTimestamp
+    var claimStatus = alertClaimProcess.alertStatus
+    var title = alertClaimProcess.notificationTitle
+    var body = alertClaimProcess.notificationBody
+    var claimKey = alertClaimProcess.attemptKey
+    alertClaimProcess.attemptKey = ""
+    root.alertClaimInFlight = false
+    var parsed = null
+    try { parsed = JSON.parse(String(raw || "").trim()) } catch (e) { parsed = null }
+    if (!parsed || parsed.ok !== true) {
+      if (claimKey !== "") root.alertFailedKey = claimKey
+      alertStateFile.reload()
+      return
+    }
+    var validAccount = epoch === root.accountEpoch && !root.loggingOut
+    if (validAccount && parsed.state) {
+      root.alertState = Model.parseAlertState(parsed.state)
+    }
+    if (parsed.claimed !== true) {
+      if (validAccount && parsed.state && claimKey !== ""
+          && (parsed.reason === "conflict" || parsed.reason === "session_changed")
+          && root.alertConflictRetryKey !== claimKey) {
+        root.alertConflictRetryKey = claimKey
+        Qt.callLater(function() {
+          if (root.snapshot) root.maybeNotify(root.snapshot)
+        })
+      }
+      return
+    }
+    if (typeof parsed.token !== "string" || parsed.token === "") return
+    var valid = validAccount && !root.saving && root.isLeader && root.snapshot
+      && root.snapshot.sessionId === claimSession
+      && root.snapshot.patient.patientId === claimPatient
+      && root.snapshot.current.timestamp === claimReading
+      && Model.glucoseStatus(root.snapshot.current.mgdl, root.snapshot.targetLowMgdl,
+          root.snapshot.targetHighMgdl) === claimStatus
+    if (!valid) {
+      if (claimKey !== "") root.alertFailedKey = claimKey
+      root.sendAlertResult(parsed.token, false, -1, epoch, true, claimKey)
+      return
+    }
     root.lastNotifyExit = -1
+    notifyProcess.attemptKey = claimKey
+    notifyProcess.token = parsed.token
+    notifyProcess.epoch = epoch
+    notifyProcess.started = false
+    notifyProcess.terminateRequested = false
+    notifyProcess.resultSent = false
     notifyProcess.command = [
       "/usr/bin/notify-send",
       "-a", "LibreLink Up",
       "-u", "normal",
       "-t", "10000",
-      notification.title,
-      notification.body
+      title,
+      body
     ]
+    root.alertDeliveryInFlight = true
     notifyProcess.running = true
+    notifyWatchdog.restart()
+    notifyKillTimer.stop()
     root.playAlertSound(root.config.alertSound)
+  }
+
+  function finishNotify(exitCode) {
+    root.stopNotifyWatchdogs()
+    if (notifyProcess.resultSent) return
+    notifyProcess.resultSent = true
+    var token = notifyProcess.token
+    var epoch = notifyProcess.epoch
+    var notifyKey = notifyProcess.attemptKey
+    notifyProcess.token = ""
+    notifyProcess.epoch = -1
+    notifyProcess.attemptKey = ""
+    notifyProcess.started = false
+    notifyProcess.terminateRequested = false
+    root.lastNotifyExit = exitCode
+    if (token !== "" && root.alertDeliveryInFlight)
+      root.sendAlertResult(token, exitCode === 0, exitCode, epoch, false, notifyKey)
+  }
+
+  function finishNotifyStartFailed() {
+    root.stopNotifyWatchdogs()
+    if (notifyProcess.resultSent) return
+    notifyProcess.resultSent = true
+    var token = notifyProcess.token
+    var epoch = notifyProcess.epoch
+    var notifyKey = notifyProcess.attemptKey
+    notifyProcess.token = ""
+    notifyProcess.epoch = -1
+    notifyProcess.attemptKey = ""
+    notifyProcess.terminateRequested = false
+    root.lastNotifyExit = -1
+    if (token !== "" && root.alertDeliveryInFlight)
+      root.sendAlertResult(token, false, -1, epoch, false, notifyKey)
+  }
+
+  function onNotifyWatchdog() {
+    if (notifyProcess.running) root.terminateProcess(notifyProcess, notifyKillTimer)
+    else root.finishNotify(-1)
+  }
+
+  function sendAlertResult(token, success, exitCode, epoch, cancelled, attemptKey) {
+    alertResultProcess.epoch = epoch
+    alertResultProcess.attemptKey = typeof attemptKey === "string" ? attemptKey : ""
+    alertResultProcess.payload = JSON.stringify({
+      token: token,
+      success: success === true,
+      exitCode: exitCode,
+      cancelled: cancelled === true,
+      nowMs: Date.now()
+    })
+    root.alertDeliveryInFlight = true
+    alertResultProcess.started = false
+    alertResultProcess.terminateRequested = false
+    alertResultProcess.running = true
+    alertResultWatchdog.restart()
+    alertResultKillTimer.stop()
+  }
+
+  function finishAlertResultStartFailed() {
+    if (!root.alertDeliveryInFlight) return
+    root.stopAlertResultWatchdogs()
+    alertResultProcess.payload = ""
+    if (alertResultProcess.attemptKey !== "") {
+      root.alertFailedKey = alertResultProcess.attemptKey
+      alertResultProcess.attemptKey = ""
+    }
+    root.alertDeliveryInFlight = false
+    alertStateFile.reload()
+  }
+
+  function onAlertResultWatchdog() {
+    if (!root.alertDeliveryInFlight) return
+    if (alertResultProcess.running) root.terminateProcess(alertResultProcess, alertResultKillTimer)
+    else root.finishAlertResultStartFailed()
+  }
+
+  function finishAlertResult(raw) {
+    if (!root.alertDeliveryInFlight) return
+    root.stopAlertResultWatchdogs()
+    alertResultProcess.payload = ""
+    var epoch = alertResultProcess.epoch
+    var resultKey = alertResultProcess.attemptKey
+    alertResultProcess.attemptKey = ""
+    root.alertDeliveryInFlight = false
+    var parsed = null
+    try { parsed = JSON.parse(String(raw || "").trim()) } catch (e) { parsed = null }
+    if (!parsed || parsed.ok !== true || parsed.applied !== true) {
+      if (resultKey !== "") root.alertFailedKey = resultKey
+      alertStateFile.reload()
+      return
+    }
+    if (parsed.state && epoch === root.accountEpoch && !root.loggingOut) {
+      root.alertState = Model.parseAlertState(parsed.state)
+    }
+    alertStateFile.reload()
   }
 
   // ---- In-panel login form ------------------------------------------------
@@ -433,7 +824,7 @@ Panel {
   function enterSetup() {
     // Only surface the sign-in form while the panel is open; opening it in the
     // background must not leave formOpen stuck while the panel is hidden.
-    if (root.formOpen || !root.opened) return
+    if (root.formOpen || root.settingsOpen || !root.opened) return
     root.openForm()
   }
 
@@ -572,9 +963,12 @@ Panel {
     try { result = JSON.parse(String(raw || "").trim()) } catch (e) { result = null }
     if (result && result.ok === true) {
       root.formOpen = false
+      root.settingsOpen = false
       root.saveErrorCode = ""
       root.formPassword = ""
       root.errorCode = ""
+      root.clearSharedError()
+      root.errorSource = ""
       // Drop the previous account's reading and alert cooldown before fetching
       // with the new credentials.
       root.snapshot = null
@@ -585,12 +979,15 @@ Panel {
       root.alertStateLoaded = true
       root.lastNotifyExit = -1
       alertStateFile.reload()
+      errorStateFile.reload()
       root.schedulePendingRefresh()
       return
     }
     var code = result && typeof result.errorCode === "string" ? result.errorCode : "unexpected"
     var allowed = ["invalid_email", "invalid_password", "invalid_region",
-      "invalid_patient_id", "invalid_input", "save_failed", "busy"]
+      "invalid_patient_id", "invalid_input", "save_failed", "busy",
+      "bad_credentials", "rate_limited", "network", "auth", "no_connection",
+      "invalid_response", "conflict"]
     if (allowed.indexOf(code) === -1) code = "unexpected"
     root.saveErrorCode = code
     if (root.pendingRefresh) root.schedulePendingRefresh()
@@ -612,6 +1009,7 @@ Panel {
   function logout() {
     if (root.loggingOut || root.saving || logoutProcess.running) return
     root.accountEpoch += 1
+    root.settingsOpen = false
     root.loggingOut = true
     root.pendingRefresh = false
     root.loading = false
@@ -643,11 +1041,14 @@ Panel {
       root.formPassword = ""
       root.snapshot = null
       root.errorCode = "missing_credentials"
+      root.errorSource = ""
+      root.clearSharedError()
       root.hasFetched = true
       root.alertState = Model.parseAlertState("")
       root.alertStateLoaded = true
       root.lastNotifyExit = -1
       alertStateFile.reload()
+      errorStateFile.reload()
       root.enterSetup()
       return
     }
@@ -714,6 +1115,7 @@ Panel {
     }
     root.lastAttemptAt = 0
     root.errorCode = "network"
+    root.errorSource = "fetch"
   }
 
   function startFetch() {
@@ -779,7 +1181,28 @@ Panel {
       // let a real fetch decide between new data and the sign-in form.
       root.snapshot = null
       root.errorCode = ""
+      root.clearSharedError()
+      root.errorSource = ""
       if (root.opened && !root.saving && !root.loggingOut && !root.loading && !root.pendingRefresh) root.refresh()
+    }
+  }
+
+  FileView {
+    id: errorStateFile
+    property bool hadFile: false
+    path: root.errorStatePath
+    watchChanges: true
+    atomicWrites: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      errorStateFile.hadFile = true
+      root.applyErrorStateText(String(text() || ""))
+    }
+    onLoadFailed: {
+      var hadFile = errorStateFile.hadFile
+      errorStateFile.hadFile = false
+      root.clearErrorStateFromFile(hadFile)
     }
   }
 
@@ -914,7 +1337,96 @@ Panel {
 
   Process {
     id: notifyProcess
-    onExited: function(exitCode) { root.lastNotifyExit = exitCode }
+    property string token: ""
+    property int epoch: -1
+    property bool started: false
+    property bool terminateRequested: false
+    property bool resultSent: true
+    property string attemptKey: ""
+    onStarted: {
+      notifyProcess.started = true
+      if (notifyProcess.terminateRequested) {
+        notifyProcess.terminateRequested = false
+        if (notifyProcess.processId && notifyProcess.processId > 0) {
+          notifyProcess.signal(15)
+          notifyKillTimer.restart()
+        }
+      }
+    }
+    onRunningChanged: {
+      if (!running && !notifyProcess.started) root.finishNotifyStartFailed()
+    }
+    onExited: function(exitCode) { root.finishNotify(exitCode) }
+  }
+
+  Process {
+    id: alertClaimProcess
+    property bool started: false
+    property bool terminateRequested: false
+    property int epoch: -1
+    property string sessionId: ""
+    property string patientId: ""
+    property real readingTimestamp: 0
+    property string alertStatus: ""
+    property string notificationTitle: ""
+    property string notificationBody: ""
+    property string payload: ""
+    property string attemptKey: ""
+    command: ["python3", root.pluginDir + "/bin/librelink_up.py", "alert-claim"]
+    stdinEnabled: true
+    onStarted: {
+      alertClaimProcess.started = true
+      if (alertClaimProcess.terminateRequested) {
+        alertClaimProcess.terminateRequested = false
+        if (alertClaimProcess.processId && alertClaimProcess.processId > 0) {
+          alertClaimProcess.signal(15)
+          alertClaimKillTimer.restart()
+        }
+        return
+      }
+      if (!root.alertClaimInFlight) return
+      write(alertClaimProcess.payload + "\n")
+      alertClaimProcess.payload = ""
+    }
+    onRunningChanged: {
+      if (!running && !alertClaimProcess.started) root.finishAlertClaimStartFailed()
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishAlertClaim(String(text || ""))
+    }
+  }
+
+  Process {
+    id: alertResultProcess
+    property bool started: false
+    property bool terminateRequested: false
+    property int epoch: -1
+    property string payload: ""
+    property string attemptKey: ""
+    command: ["python3", root.pluginDir + "/bin/librelink_up.py", "alert-result"]
+    stdinEnabled: true
+    onStarted: {
+      alertResultProcess.started = true
+      if (alertResultProcess.terminateRequested) {
+        alertResultProcess.terminateRequested = false
+        if (alertResultProcess.processId && alertResultProcess.processId > 0) {
+          alertResultProcess.signal(15)
+          alertResultKillTimer.restart()
+        }
+        return
+      }
+      if (!root.alertDeliveryInFlight) return
+      write(alertResultProcess.payload + "\n")
+      alertResultProcess.payload = ""
+    }
+    onRunningChanged: {
+      if (!running && !alertResultProcess.started) root.finishAlertResultStartFailed()
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishAlertResult(String(text || ""))
+    }
   }
 
   // Periodic refresh is disclosed in the README and can be turned off with
@@ -940,7 +1452,7 @@ Panel {
 
   Timer {
     id: saveWatchdog
-    interval: 15000
+    interval: 45000
     repeat: false
     onTriggered: root.onSaveWatchdog()
   }
@@ -981,6 +1493,48 @@ Panel {
   }
 
   Timer {
+    id: alertClaimWatchdog
+    interval: 10000
+    repeat: false
+    onTriggered: root.onAlertClaimWatchdog()
+  }
+
+  Timer {
+    id: alertClaimKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: root.forceKillProcess(alertClaimProcess, alertClaimKillTimer)
+  }
+
+  Timer {
+    id: notifyWatchdog
+    interval: 15000
+    repeat: false
+    onTriggered: root.onNotifyWatchdog()
+  }
+
+  Timer {
+    id: notifyKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: root.forceKillProcess(notifyProcess, notifyKillTimer)
+  }
+
+  Timer {
+    id: alertResultWatchdog
+    interval: 10000
+    repeat: false
+    onTriggered: root.onAlertResultWatchdog()
+  }
+
+  Timer {
+    id: alertResultKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: root.forceKillProcess(alertResultProcess, alertResultKillTimer)
+  }
+
+  Timer {
     id: autoTimer
     interval: Math.max(1, root.config.refreshMinutes) * 60000
     running: root.isLeader && root.config.refreshMinutes > 0 && !root.saving && !root.loggingOut && !saveProcess.running && !logoutProcess.running
@@ -990,13 +1544,14 @@ Panel {
 
   Timer {
     interval: 30000
-    running: root.opened
+    running: true
     repeat: true
     onTriggered: root.now = Date.now()
   }
 
   onOpenedChanged: {
     if (!opened) {
+      root.settingsOpen = false
       if (root.formOpen && !root.saving && !root.loggingOut) root.cancelForm()
       return
     }
@@ -1017,10 +1572,15 @@ Panel {
 
   onFormatLocaleChanged: chart.requestPaint()
 
+  onIsLeaderChanged: {
+    if (root.isLeader && root.snapshot) root.maybeNotify(root.snapshot)
+  }
+
   Component.onCompleted: {
     root.now = Date.now()
     cacheFile.reload()
     alertStateFile.reload()
+    errorStateFile.reload()
     if (root.isLeader) root.refresh()
   }
 
@@ -1037,7 +1597,8 @@ Panel {
     hasVisualContent: root.vertical ? root.verticalLines().length > 0 : text !== ""
     fixedHeight: root.vertical ? root.verticalLines().length * root.verticalLineHeight : -1
     active: root.outOfRange
-    dimmed: !root.snapshot && !root.loading
+    dimmed: (!root.snapshot && !root.loading)
+      || (root.snapshot !== null && root.freshnessState !== "fresh")
     horizontalMargin: 8.5
     tooltipText: root.tooltipText()
 
@@ -1051,6 +1612,7 @@ Panel {
   Column {
     visible: root.vertical
     anchors.fill: parent
+    opacity: root.snapshot !== null && root.freshnessState !== "fresh" ? 0.55 : 1
 
     Repeater {
       model: root.verticalLines()
@@ -1087,7 +1649,8 @@ Panel {
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
     function refresh(): void { root.refresh() }
-    function setup(): void { root.open(); root.openForm() }
+    function setup(): void { root.open(); root.settingsOpen = false; root.openForm() }
+    function settings(): void { root.open(); root.settingsOpen = true }
     function logout(): void { root.logout() }
     function status(): string {
       return JSON.stringify({
@@ -1105,6 +1668,13 @@ Panel {
         lastSoundExit: root.lastSoundExit,
         lastAlertAt: root.alertState.lastAlertAt,
         lastNotifyExit: root.lastNotifyExit,
+        alertClaimInFlight: root.alertClaimInFlight,
+        alertDeliveryInFlight: root.alertDeliveryInFlight,
+        alertPending: root.alertState.pending !== null,
+        lastDeliveryStatus: root.alertState.delivery ? root.alertState.delivery.status : "",
+        lastDeliveryExit: root.alertState.delivery ? root.alertState.delivery.exitCode : 0,
+        lastDeliveryAt: root.alertState.delivery ? root.alertState.delivery.at : 0,
+        settingsOpen: root.settingsOpen,
         formOpen: root.formOpen,
         saving: root.saving,
         loggingOut: root.loggingOut,
@@ -1179,16 +1749,6 @@ Panel {
                 }
 
                 PanelActionButton {
-                  iconText: "󰍃"
-                  tooltipText: strings.t("panel.logout.tooltip")
-                  foreground: root.fg
-                  fontFamily: root.ff
-                  enabled: !root.loggingOut
-                  opacity: root.loggingOut ? 0.5 : 1
-                  onClicked: root.logout()
-                }
-
-                PanelActionButton {
                   iconText: "󰅖"
                   tooltipText: strings.t("panel.close.tooltip")
                   foreground: root.fg
@@ -1201,7 +1761,7 @@ Panel {
 
           // ---------- Reading, graph and controls (when data is available)
           Column {
-            visible: root.snapshot !== null
+            visible: root.snapshot !== null && !root.settingsOpen
             width: parent.width
             spacing: Commons.Style.space(10)
 
@@ -1212,6 +1772,7 @@ Panel {
               Row {
                 anchors.horizontalCenter: parent.horizontalCenter
                 spacing: Commons.Style.space(6)
+                opacity: root.freshnessState === "fresh" ? 1 : 0.55
 
                 Text {
                   id: valueText
@@ -1302,9 +1863,48 @@ Panel {
               }
             }
 
-            // Stale warning: keep the last reading visible when a refresh fails.
+            // Stale warning: keep the last reading visible when a refresh fails
+            // or the measurement itself becomes stale/offline.
+            // Sensor lifetime summary and expiry warning.
+            Column {
+              width: parent.width
+              spacing: Commons.Style.space(6)
+              visible: root.sensorWarningText() !== ""
+
+              Rectangle {
+                visible: root.sensorWarningText() !== ""
+                width: parent.width
+                height: sensorWarningColumn.implicitHeight + Commons.Style.space(16)
+                color: Commons.Util.alpha(root.urgent, 0.10)
+                border.width: 1
+                border.color: Commons.Util.alpha(root.urgent, 0.35)
+                radius: Commons.Style.cornerRadius
+
+                Column {
+                  id: sensorWarningColumn
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Commons.Style.space(10)
+                  anchors.rightMargin: Commons.Style.space(10)
+                  spacing: Commons.Style.space(2)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    text: root.sensorWarningText()
+                    color: root.fg
+                    font.family: root.ff
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    font.bold: true
+                  }
+                }
+              }
+            }
+
             Rectangle {
-              visible: root.errorCode !== ""
+              visible: root.errorCode !== "" || root.freshnessState !== "fresh"
               width: parent.width
               height: staleColumn.implicitHeight + Commons.Style.space(16)
               color: Commons.Util.alpha(root.urgent, 0.10)
@@ -1325,6 +1925,7 @@ Panel {
                   textFormat: Text.PlainText
                   width: parent.width
                   wrapMode: Text.Wrap
+                  visible: root.errorCode !== ""
                   text: root.errorText(root.errorCode)
                   color: root.fg
                   font.family: root.ff
@@ -1336,7 +1937,19 @@ Panel {
                   textFormat: Text.PlainText
                   width: parent.width
                   wrapMode: Text.Wrap
-                  text: strings.t("panel.stale")
+                  visible: root.errorCode === "" && root.freshnessState !== "fresh"
+                  text: root.freshnessText()
+                  color: root.fg
+                  font.family: root.ff
+                  font.pixelSize: Commons.Style.font.bodySmall
+                  font.bold: true
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  wrapMode: Text.Wrap
+                  text: root.staleDetailText()
                   color: root.dim
                   font.family: root.ff
                   font.pixelSize: Commons.Style.font.caption
@@ -1467,23 +2080,52 @@ Panel {
                     ctx.fillText(root.timeLabel(xt.t), xt.x, plot.y + plot.h + Math.round(Commons.Style.space(7)))
                   }
 
-                  // History line.
-                  var lineColor = chart.outOfRange ? chart.urgentColor : chart.fgColor
-                  if (g.points.length > 1) {
+                  // Missing-data gaps: shade the interval and label it, and
+                  // do not connect points across it on either side.
+                  for (var gapIndex = 0; gapIndex < g.gaps.length; gapIndex++) {
+                    var gap = g.gaps[gapIndex]
+                    var gapX1 = Math.max(plot.x, Math.min(plot.x + plot.w, gap.x1))
+                    var gapX2 = Math.max(plot.x, Math.min(plot.x + plot.w, gap.x2))
+                    var gapW = gapX2 - gapX1
+                    if (gapW <= 0) continue
+                    ctx.fillStyle = Commons.Util.alpha(chart.urgentColor, 0.07)
+                    ctx.fillRect(gapX1, plot.y, gapW, plot.h)
+                    ctx.strokeStyle = Commons.Util.alpha(chart.urgentColor, 0.25)
+                    ctx.lineWidth = 1
                     ctx.beginPath()
-                    ctx.strokeStyle = lineColor
-                    ctx.lineWidth = 2
-                    ctx.lineJoin = "round"
-                    ctx.lineCap = "round"
-                    ctx.moveTo(g.points[0].x, g.points[0].y)
-                    for (var p = 1; p < g.points.length; p++)
-                      ctx.lineTo(g.points[p].x, g.points[p].y)
+                    ctx.moveTo(gapX1, plot.y)
+                    ctx.lineTo(gapX1, plot.y + plot.h)
+                    ctx.moveTo(gapX2, plot.y)
+                    ctx.lineTo(gapX2, plot.y + plot.h)
                     ctx.stroke()
-                  } else if (g.points.length === 1) {
-                    ctx.beginPath()
-                    ctx.fillStyle = Commons.Util.alpha(lineColor, 0.85)
-                    ctx.arc(g.points[0].x, g.points[0].y, 3, 0, Math.PI * 2)
-                    ctx.fill()
+                    if (gapW >= 44) {
+                      ctx.fillStyle = Commons.Util.alpha(chart.fgColor, 0.62)
+                      ctx.textAlign = "center"
+                      ctx.textBaseline = "top"
+                      ctx.fillText(strings.t("panel.graphGap"), (gapX1 + gapX2) / 2, plot.y + 4)
+                    }
+                  }
+
+                  // History lines, split at gaps so missing data stays visible.
+                  var lineColor = chart.outOfRange ? chart.urgentColor : chart.fgColor
+                  ctx.lineWidth = 2
+                  ctx.lineJoin = "round"
+                  ctx.lineCap = "round"
+                  for (var segmentIndex = 0; segmentIndex < g.segments.length; segmentIndex++) {
+                    var segment = g.segments[segmentIndex]
+                    if (segment.length > 1) {
+                      ctx.beginPath()
+                      ctx.strokeStyle = lineColor
+                      ctx.moveTo(segment[0].x, segment[0].y)
+                      for (var p = 1; p < segment.length; p++)
+                        ctx.lineTo(segment[p].x, segment[p].y)
+                      ctx.stroke()
+                    } else if (segment.length === 1) {
+                      ctx.beginPath()
+                      ctx.fillStyle = Commons.Util.alpha(lineColor, 0.85)
+                      ctx.arc(segment[0].x, segment[0].y, 3, 0, Math.PI * 2)
+                      ctx.fill()
+                    }
                   }
 
                   // Current reading dot.
@@ -1515,92 +2157,6 @@ Panel {
               }
             }
 
-            // Range and auto-refresh controls.
-            Row {
-              spacing: Commons.Style.space(6)
-
-              Repeater {
-                model: Model.RANGE_OPTIONS
-                delegate: Button {
-                  required property var modelData
-                  text: root.rangeLabel(modelData)
-                  selected: root.config.rangeHours === modelData
-                  bordered: true
-                  foreground: root.fg
-                  fontFamily: root.ff
-                  fontSize: Commons.Style.font.bodySmall
-                  verticalPadding: Commons.Style.space(4)
-                  onClicked: root.setSetting("rangeHours", modelData)
-                }
-              }
-
-              Button {
-                text: root.refreshLabel()
-                bordered: true
-                foreground: root.fg
-                fontFamily: root.ff
-                fontSize: Commons.Style.font.bodySmall
-                verticalPadding: Commons.Style.space(4)
-                tooltipText: strings.t("refresh.tooltip")
-                onClicked: root.setSetting("refreshMinutes", Model.nextRefresh(root.config.refreshMinutes))
-              }
-            }
-
-            // Unit controls.
-            Row {
-              spacing: Commons.Style.space(6)
-
-              Repeater {
-                model: [{ key: "mmol" }, { key: "mgdl" }]
-                delegate: Button {
-                  required property var modelData
-                  text: strings.t("unit." + modelData.key)
-                  selected: root.config.unit === modelData.key
-                  bordered: true
-                  foreground: root.fg
-                  fontFamily: root.ff
-                  fontSize: Commons.Style.font.bodySmall
-                  verticalPadding: Commons.Style.space(4)
-                  onClicked: root.setSetting("unit", modelData.key)
-                }
-              }
-            }
-
-            // Out-of-range notify-send alerts and their minimum interval.
-            Row {
-              spacing: Commons.Style.space(6)
-
-              Button {
-                text: root.alertsLabel()
-                selected: root.config.alerts
-                bordered: true
-                foreground: root.fg
-                fontFamily: root.ff
-                fontSize: Commons.Style.font.bodySmall
-                verticalPadding: Commons.Style.space(4)
-                tooltipText: strings.t("alerts.tooltip")
-                onClicked: root.setSetting("alerts", !root.config.alerts)
-              }
-
-              Repeater {
-                model: root.config.alerts ? Model.ALERT_OPTIONS : []
-
-                delegate: Button {
-                  required property var modelData
-                  text: root.alertOptionLabel(modelData)
-                  selected: root.config.alertMinutes === modelData
-                  bordered: true
-                  foreground: root.fg
-                  fontFamily: root.ff
-                  fontSize: Commons.Style.font.bodySmall
-                  verticalPadding: Commons.Style.space(4)
-                  tooltipText: strings.t("alerts.interval.tooltip")
-                  onClicked: root.setSetting("alertMinutes", modelData)
-                }
-              }
-            }
-
-
             Text {
               textFormat: Text.PlainText
               visible: text !== ""
@@ -1613,10 +2169,195 @@ Panel {
             }
           }
 
+          // Unified settings: every existing option plus account actions lives
+          // here behind the single Settings button at the bottom of the popup.
+          Rectangle {
+            visible: root.settingsOpen
+            width: parent.width
+            height: settingsColumn.implicitHeight + Commons.Style.space(24)
+            color: Commons.Util.alpha(root.fg, 0.04)
+            border.width: 1
+            border.color: Commons.Util.alpha(root.fg, 0.12)
+            radius: Commons.Style.cornerRadius
+
+            Column {
+              id: settingsColumn
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.leftMargin: Commons.Style.space(12)
+              anchors.rightMargin: Commons.Style.space(12)
+              anchors.topMargin: Commons.Style.space(12)
+              spacing: Commons.Style.space(10)
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("settings.title")
+                color: root.fg
+                font.family: root.ff
+                font.pixelSize: Commons.Style.font.title
+                font.bold: true
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("settings.section.graph")
+                color: root.dim
+                font.family: root.ff
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              Row {
+                spacing: Commons.Style.space(6)
+
+                Repeater {
+                  model: Model.RANGE_OPTIONS
+                  delegate: Button {
+                    required property var modelData
+                    text: root.rangeLabel(modelData)
+                    selected: root.config.rangeHours === modelData
+                    bordered: true
+                    foreground: root.fg
+                    fontFamily: root.ff
+                    fontSize: Commons.Style.font.bodySmall
+                    verticalPadding: Commons.Style.space(4)
+                    onClicked: root.setSetting("rangeHours", modelData)
+                  }
+                }
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("settings.section.refresh")
+                color: root.dim
+                font.family: root.ff
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              Row {
+                spacing: Commons.Style.space(6)
+
+                Button {
+                  text: root.refreshLabel()
+                  bordered: true
+                  foreground: root.fg
+                  fontFamily: root.ff
+                  fontSize: Commons.Style.font.bodySmall
+                  verticalPadding: Commons.Style.space(4)
+                  tooltipText: strings.t("refresh.tooltip")
+                  onClicked: root.setSetting("refreshMinutes", Model.nextRefresh(root.config.refreshMinutes))
+                }
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("settings.section.units")
+                color: root.dim
+                font.family: root.ff
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              Row {
+                spacing: Commons.Style.space(6)
+
+                Repeater {
+                  model: [{ key: "mmol" }, { key: "mgdl" }]
+                  delegate: Button {
+                    required property var modelData
+                    text: strings.t("unit." + modelData.key)
+                    selected: root.config.unit === modelData.key
+                    bordered: true
+                    foreground: root.fg
+                    fontFamily: root.ff
+                    fontSize: Commons.Style.font.bodySmall
+                    verticalPadding: Commons.Style.space(4)
+                    onClicked: root.setSetting("unit", modelData.key)
+                  }
+                }
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("settings.section.alerts")
+                color: root.dim
+                font.family: root.ff
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              Row {
+                spacing: Commons.Style.space(6)
+
+                Button {
+                  text: root.alertsLabel()
+                  selected: root.config.alerts
+                  bordered: true
+                  foreground: root.fg
+                  fontFamily: root.ff
+                  fontSize: Commons.Style.font.bodySmall
+                  verticalPadding: Commons.Style.space(4)
+                  tooltipText: strings.t("alerts.tooltip")
+                  onClicked: root.setSetting("alerts", !root.config.alerts)
+                }
+
+                Repeater {
+                  model: root.config.alerts ? Model.ALERT_OPTIONS : []
+
+                  delegate: Button {
+                    required property var modelData
+                    text: root.alertOptionLabel(modelData)
+                    selected: root.config.alertMinutes === modelData
+                    bordered: true
+                    foreground: root.fg
+                    fontFamily: root.ff
+                    fontSize: Commons.Style.font.bodySmall
+                    verticalPadding: Commons.Style.space(4)
+                    tooltipText: strings.t("alerts.interval.tooltip")
+                    onClicked: root.setSetting("alertMinutes", modelData)
+                  }
+                }
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("settings.section.account")
+                color: root.dim
+                font.family: root.ff
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              Row {
+                spacing: Commons.Style.space(6)
+
+                Button {
+                  text: strings.t("settings.account.change")
+                  bordered: true
+                  foreground: root.fg
+                  fontFamily: root.ff
+                  fontSize: Commons.Style.font.bodySmall
+                  verticalPadding: Commons.Style.space(4)
+                  enabled: !root.saving && !root.loggingOut
+                  opacity: root.saving || root.loggingOut ? 0.5 : 1
+                  onClicked: {
+                    root.settingsOpen = false
+                    root.openForm()
+                  }
+                }
+
+                Button {
+                  text: strings.t("settings.account.logout")
+                  bordered: true
+                  foreground: root.fg
+                  fontFamily: root.ff
+                  fontSize: Commons.Style.font.bodySmall
+                  verticalPadding: Commons.Style.space(4)
+                  enabled: !root.loggingOut
+                  opacity: root.loggingOut ? 0.5 : 1
+                  onClicked: root.logout()
+                }
+              }
+            }
+          }
+
           // Login form, shown for missing credentials or when the user asks to
           // change the account. Credentials are saved by the helper via stdin.
           Rectangle {
-            visible: root.formOpen
+            visible: root.formOpen && !root.settingsOpen
             width: parent.width
             height: setupColumn.implicitHeight + Commons.Style.space(24)
             color: Commons.Util.alpha(root.fg, 0.04)
@@ -1824,7 +2565,7 @@ Panel {
 
           // ---------- No data yet: loading, empty state, or an error
           Column {
-            visible: root.snapshot === null
+            visible: root.snapshot === null && !root.settingsOpen
             width: parent.width
             spacing: Commons.Style.space(10)
 
@@ -1908,6 +2649,18 @@ Panel {
                 }
               }
             }
+          }
+
+          Button {
+            width: parent.width
+            text: root.settingsOpen ? strings.t("settings.done") : strings.t("settings.title")
+            bordered: true
+            foreground: root.fg
+            fontFamily: root.ff
+            fontSize: Commons.Style.font.bodySmall
+            verticalPadding: Commons.Style.space(6)
+            tooltipText: strings.t("settings.tooltip")
+            onClicked: root.settingsOpen = !root.settingsOpen
           }
         }
       }
