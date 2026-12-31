@@ -81,3 +81,18 @@ function canSendAlert(state) {
     && state.sessionMatches && state.patientMatches
     && state.readingMatches && state.statusMatches)
 }
+
+function refreshDue(state) {
+  if (!state || !state.isLeader || state.loggingOut || state.saving || state.loading
+      || state.saveRunning || state.logoutRunning) return false
+  if (!(state.refreshMinutes > 0) || !(state.lastAttemptAt > 0)) return false
+  if (typeof state.nowMs !== "number" || !isFinite(state.nowMs) || state.nowMs < 0) return false
+  return state.nowMs - state.lastAttemptAt >= state.refreshMinutes * 60000 + 15000
+}
+
+function refreshOnOpenDue(state) {
+  if (!state || state.loggingOut || state.saving || state.loading) return false
+  if (!(state.refreshMinutes > 0) || typeof state.nowMs !== "number" || !isFinite(state.nowMs) || state.nowMs < 0) return false
+  var last = Math.max(state.lastAttemptAt || 0, (state.fetchedAt || 0) * 1000)
+  return state.nowMs - last > 60000
+}

@@ -382,6 +382,7 @@ Panel {
   function applyCacheText(raw) {
     if (root.pendingRefresh || root.loggingOut || root.saving) return
     root.applySnapshotResult(Model.parseResult(raw), "cache")
+    root.now = Date.now()
   }
 
   function applyErrorStateText(raw) {
@@ -1553,10 +1554,24 @@ Panel {
   }
 
   Timer {
+    id: ageTimer
     interval: 30000
     running: true
     repeat: true
-    onTriggered: root.now = Date.now()
+    onTriggered: {
+      root.now = Date.now()
+      if (Lifecycle.refreshDue({
+        isLeader: root.isLeader,
+        refreshMinutes: root.config.refreshMinutes,
+        loggingOut: root.loggingOut,
+        saving: root.saving,
+        loading: root.loading,
+        saveRunning: saveProcess.running,
+        logoutRunning: logoutProcess.running,
+        lastAttemptAt: root.lastAttemptAt,
+        nowMs: root.now
+      })) root.refresh()
+    }
   }
 
   onOpenedChanged: {
@@ -1568,16 +1583,20 @@ Panel {
     root.now = Date.now()
     if (root.loggingOut) return
     if (root.errorCode === "missing_credentials" && !root.formOpen) root.openForm()
-    if (!root.isLeader) {
-      cacheFile.reload()
-      if (root.snapshot === null && root.errorCode === "" && !root.loading && !root.saving && !root.loggingOut) root.refresh()
-      return
-    }
+    if (!root.isLeader) cacheFile.reload()
     if (root.snapshot === null && root.errorCode === "" && !root.loading && !root.saving && !root.loggingOut) {
       root.refresh()
       return
     }
-    if (root.config.refreshMinutes > 0 && !root.loading && Date.now() - root.lastAttemptAt > 60000) root.refresh()
+    if (Lifecycle.refreshOnOpenDue({
+      loggingOut: root.loggingOut,
+      saving: root.saving,
+      loading: root.loading,
+      refreshMinutes: root.config.refreshMinutes,
+      fetchedAt: root.snapshot && root.snapshot.fetchedAt > 0 ? root.snapshot.fetchedAt : 0,
+      lastAttemptAt: root.lastAttemptAt,
+      nowMs: root.now
+    })) root.refresh()
   }
 
   onFormatLocaleChanged: chart.requestPaint()

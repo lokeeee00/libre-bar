@@ -446,6 +446,7 @@ new Function("exports", lifecycleSource + `
 Object.assign(exports, {
   validPid, fetchResultDisposition, pendingRefreshAction, refreshDecision,
   alertStateIsNewer, canNotify, canSendAlert,
+  refreshDue, refreshOnOpenDue,
 });`)(Lifecycle);
 
 test("lifecycle decisions cover process ordering, timeouts and account changes", () => {
@@ -630,4 +631,16 @@ test("English and Russian translations stay complete and in sync", () => {
     assert.ok(ru[key] && ru[key].one && ru[key].few && ru[key].many && ru[key].other,
       "Russian plural incomplete: " + key);
   }
+  const due = { isLeader: true, refreshMinutes: 5, lastAttemptAt: 1000, nowMs: 1000 + 5 * 60000 + 15000, loggingOut: false, saving: false, loading: false, saveRunning: false, logoutRunning: false };
+  assert.equal(Lifecycle.refreshDue(due), true);
+  assert.equal(Lifecycle.refreshDue({ ...due, nowMs: due.nowMs - 1 }), false);
+  assert.equal(Lifecycle.refreshDue({ ...due, isLeader: false }), false);
+  assert.equal(Lifecycle.refreshDue({ ...due, saving: true }), false);
+  assert.equal(Lifecycle.refreshDue({ ...due, refreshMinutes: 0 }), false);
+  assert.equal(Lifecycle.refreshDue({ ...due, lastAttemptAt: 0 }), false);
+  const openState = { refreshMinutes: 5, loggingOut: false, saving: false, loading: false, fetchedAt: 100, lastAttemptAt: 0, nowMs: 100 * 1000 + 60001 };
+  assert.equal(Lifecycle.refreshOnOpenDue(openState), true);
+  assert.equal(Lifecycle.refreshOnOpenDue({ ...openState, nowMs: openState.nowMs - 1 }), false);
+  assert.equal(Lifecycle.refreshOnOpenDue({ ...openState, refreshMinutes: 0 }), false);
+  assert.equal(Lifecycle.refreshOnOpenDue({ ...openState, lastAttemptAt: openState.nowMs }), false);
 });
