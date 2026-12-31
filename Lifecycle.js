@@ -74,3 +74,10 @@ function canNotify(state) {
   return !!(state && state.isLeader && !state.saving && !state.pendingRefresh
     && !state.loggingOut && state.alertStateLoaded && state.hasSnapshot)
 }
+
+function canSendAlert(state) {
+  return !!(state && state.validAccount && !state.saving && state.isLeader
+    && state.alertsEnabled === true && state.hasSnapshot
+    && state.sessionMatches && state.patientMatches
+    && state.readingMatches && state.statusMatches)
+}

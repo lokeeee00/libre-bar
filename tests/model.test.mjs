@@ -445,7 +445,7 @@ const Lifecycle = {};
 new Function("exports", lifecycleSource + `
 Object.assign(exports, {
   validPid, fetchResultDisposition, pendingRefreshAction, refreshDecision,
-  alertStateIsNewer, canNotify,
+  alertStateIsNewer, canNotify, canSendAlert,
 });`)(Lifecycle);
 
 test("lifecycle decisions cover process ordering, timeouts and account changes", () => {
@@ -489,6 +489,18 @@ test("lifecycle decisions cover process ordering, timeouts and account changes",
   assert.equal(Lifecycle.canNotify({ isLeader: true, saving: false, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), true);
   assert.equal(Lifecycle.canNotify({ isLeader: false, saving: false, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), false);
   assert.equal(Lifecycle.canNotify({ isLeader: true, saving: true, pendingRefresh: false, loggingOut: false, alertStateLoaded: true, hasSnapshot: true }), false);
+  const sendState = {
+    validAccount: true, saving: false, isLeader: true, alertsEnabled: true,
+    hasSnapshot: true, sessionMatches: true, patientMatches: true,
+    readingMatches: true, statusMatches: true,
+  };
+  assert.equal(Lifecycle.canSendAlert(sendState), true);
+  assert.equal(Lifecycle.canSendAlert({ ...sendState, alertsEnabled: false }), false);
+  assert.equal(Lifecycle.canSendAlert({ ...sendState, validAccount: false }), false);
+  assert.equal(Lifecycle.canSendAlert({ ...sendState, saving: true }), false);
+  assert.equal(Lifecycle.canSendAlert({ ...sendState, isLeader: false }), false);
+  assert.equal(Lifecycle.canSendAlert({ ...sendState, sessionMatches: false }), false);
+  assert.equal(Lifecycle.canSendAlert({ ...sendState, statusMatches: false }), false);
 });
 
 test("sensor expiry estimates lifetime and warns under three days", () => {

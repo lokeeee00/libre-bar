@@ -161,7 +161,8 @@ The value must be a semantic version (`X.Y.Z`); invalid values fall back to
   session and patient, so logout or changing account/patient discards them.
 - Only the primary screen's bar instance sends notifications and plays sounds.
 - **Alerts: on/off** toggle in **Settings**. Turning alerts off silences both
-  notifications and sound.
+  notifications and sound and cancels a pending alert claim; consent is
+  rechecked immediately before `notify-send` is launched.
 - Only the `warning` sound is used (`alertSound` setting is always
   `warning`). If `canberra-gtk-play` or the sound theme is missing, the
   notification still appears, just silently.

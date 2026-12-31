@@ -56,6 +56,8 @@ Panel {
     root.settings = entry
     if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
       root.bar.shell.updateEntryInline(root.moduleName, entry)
+    if (patch && Object.prototype.hasOwnProperty.call(patch, "alerts")
+        && patch.alerts === true && root.snapshot) root.maybeNotify(root.snapshot)
   }
 
   function setSetting(key, value) {
@@ -653,14 +655,22 @@ Panel {
       return
     }
     if (typeof parsed.token !== "string" || parsed.token === "") return
-    var valid = validAccount && !root.saving && root.isLeader && root.snapshot
-      && root.snapshot.sessionId === claimSession
-      && root.snapshot.patient.patientId === claimPatient
-      && root.snapshot.current.timestamp === claimReading
-      && Model.glucoseStatus(root.snapshot.current.mgdl, root.snapshot.targetLowMgdl,
-          root.snapshot.targetHighMgdl) === claimStatus
+    var alertsEnabled = root.config.alerts === true
+    var hasSnapshot = root.snapshot !== null
+    var valid = Lifecycle.canSendAlert({
+      validAccount: validAccount,
+      saving: root.saving,
+      isLeader: root.isLeader,
+      alertsEnabled: alertsEnabled,
+      hasSnapshot: hasSnapshot,
+      sessionMatches: hasSnapshot && root.snapshot.sessionId === claimSession,
+      patientMatches: hasSnapshot && root.snapshot.patient.patientId === claimPatient,
+      readingMatches: hasSnapshot && root.snapshot.current.timestamp === claimReading,
+      statusMatches: hasSnapshot && Model.glucoseStatus(root.snapshot.current.mgdl,
+        root.snapshot.targetLowMgdl, root.snapshot.targetHighMgdl) === claimStatus
+    })
     if (!valid) {
-      if (claimKey !== "") root.alertFailedKey = claimKey
+      if (alertsEnabled && claimKey !== "") root.alertFailedKey = claimKey
       root.sendAlertResult(parsed.token, false, -1, epoch, true, claimKey)
       return
     }
